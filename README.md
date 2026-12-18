@@ -71,30 +71,41 @@ Models are listed in `models.json`. Use the **lowercase IDs the Poe API accepts*
   `download_chat`, `delete_chat`.
 - When a participant deletes a chat it is only hidden from them; the data stays for the research team.
 
-Export (needs the admin token):
+Export (needs the admin token; files are Excel-safe CSVs):
 
 ```bash
-curl -H "x-admin-token: $ADMIN_TOKEN" https://YOUR-SITE/admin/export.csv -o messages.csv
-curl -H "x-admin-token: $ADMIN_TOKEN" https://YOUR-SITE/admin/events.csv   -o events.csv
+curl -H "x-admin-token: $ADMIN_TOKEN" https://YOUR-SITE/admin/export.csv       -o messages.csv
+curl -H "x-admin-token: $ADMIN_TOKEN" https://YOUR-SITE/admin/events.csv       -o events.csv
+curl -H "x-admin-token: $ADMIN_TOKEN" https://YOUR-SITE/admin/participants.csv -o participants.csv
 ```
 
-## Deploy
+## Deploy (DanubeData — EU / Germany)
 
-See the steps in the project chat or follow these (Render):
-
-1. Push this repo to GitHub (private recommended).
-2. In Render choose **New > Blueprint**, select the repo. `render.yaml` and the `Dockerfile` do the rest.
-3. When asked, paste `POE_API_KEY`. `SECRET_KEY` and `ADMIN_TOKEN` are generated for you.
-4. Open the **Shell** tab and load participants:
+1. Push this repo to a **private** GitHub repository (`.env`, `*.db`, and `*.csv` are git-ignored).
+2. In [DanubeData](https://console.danubedata.ro), create a **Managed Database → PostgreSQL** in **Falkenstein, Germany (FSN1)** (`DD Puiu`, Single server, Standard private network). Leave public access **off**.
+3. Copy the database's **private** PostgreSQL connection string (`postgresql://...`).
+4. In the same DanubeData project, create a **Rapids** container linked to your private GitHub repo (it builds automatically from `Dockerfile`, port `8000`, health check `/healthz`).
+5. Add these environment variables in Rapids (never commit them to git):
+   - `DATABASE_URL` — private PostgreSQL connection string from step 3
+   - `POE_API_KEY` — your Poe API key
+   - `SECRET_KEY` — 64-char random hex (`python3 -c "import secrets; print(secrets.token_hex(32))"`)
+   - `ADMIN_TOKEN` — 32-char random hex (`python3 -c "import secrets; print(secrets.token_hex(16))"`)
+   - `HTTPS_ONLY` — `1`
+   - `DAILY_LIMIT` — `100`
+   - *(Optional)* `LS_RPC_URL`, `LS_USER`, `LS_PASSWORD`, `LS_SURVEY_ID` for automatic LimeSurvey token validation
+6. Load participant codes over HTTPS (keeps Postgres private—no public DB IP needed):
    ```bash
-   cat > codes.csv <<'EOF'
-   code
-   abc123
-   def456
-   EOF
-   python import_codes.py codes.csv code
+   ADMIN_TOKEN="your_admin_token" python3 import_codes.py codes.csv code https://YOUR-APP.danubedata.run
    ```
-5. Visit your `.onrender.com` URL and log in with one of the codes.
+7. Visit your `https://...` URL and test login + a full streaming reply.
+
+## Security & EU privacy checklist
+
+- Keep the GitHub repo **private**; never commit `.env`, `*.db`, or `*.csv`.
+- Keep PostgreSQL on DanubeData's **private network** (no public IP).
+- Keep `HTTPS_ONLY=1` in production and store all secrets only in DanubeData environment variables.
+- Use **pseudonymous participant codes** (never real names or emails) and remind participants not to enter personal information in chat prompts (prompts are sent to `api.poe.com`).
+- No third-party browser fonts or trackers are loaded (`Content-Security-Policy` allows `'self'` only).
 
 ## Redirect from LimeSurvey
 
@@ -112,9 +123,3 @@ https://YOUR-SITE/?pid={TOKEN}
 - The ID must already be in the database. Export the same values from LimeSurvey
   (tokens or IDs) and load them with `python import_codes.py file.csv COLUMN`.
 
-## Security checklist
-
-- `.env`, `*.db` and `*.csv` are git-ignored. Never commit them.
-- Secrets are set as environment variables on the host, not in files.
-- Revoke and replace the Poe key if it is ever pasted somewhere public.
-- Keep the database on the persistent disk and back it up.

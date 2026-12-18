@@ -7,7 +7,7 @@ import time
 import urllib.request
 import uuid
 from collections import defaultdict
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -33,7 +33,40 @@ MODELS = json.load(open("models.json"))
 
 poe = OpenAI(api_key=os.environ["POE_API_KEY"], base_url="https://api.poe.com/v1")
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+# No public Swagger/OpenAPI pages: they would advertise every endpoint to anyone.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    ),
+}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    if os.getenv("HTTPS_ONLY") == "1":
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if request.url.path.startswith(("/api/", "/admin/")):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
+
+
 app.add_middleware(
     SessionMiddleware,
     secret_key=os.environ["SECRET_KEY"],
@@ -43,7 +76,14 @@ app.add_middleware(
 )
 
 
-init_db()
+@app.get("/healthz")
+def healthz():
+    try:
+        with closing(db()) as c:
+            c.execute("SELECT 1").fetchone()
+        return {"ok": True}
+    except Exception:
+        raise HTTPException(503, "Database unavailable")
 
 
 def _ls_rpc(method: str, params: list):
@@ -76,6 +116,45 @@ def limesurvey_has_token(token: str) -> bool:
 # ponytail: in-memory login throttle keyed by client IP; behind a proxy every
 # visitor shares one IP, so pass the real IP through (uvicorn --proxy-headers)
 FAILS = defaultdict(list)
+# X-Forwarded-For can be spoofed to dodge the per-IP limit, so also cap failures site-wide.
+GLOBAL_FAILS: list[float] = []
+GLOBAL_FAIL_LIMIT = int(os.getenv("GLOBAL_FAIL_LIMIT", "200"))  # per 10 minutes
+MAX_ID_LEN = 200
+MAX_CID_LEN = 64
+
+
+def _check_throttle(ip: str, now: float):
+    for k in [k for k, v in FAILS.items() if not v or now - v[-1] >= 600]:
+        del FAILS[k]  # keep the throttle table from growing forever
+    FAILS[ip] = [t for t in FAILS[ip] if now - t < 600]
+    GLOBAL_FAILS[:] = [t for t in GLOBAL_FAILS if now - t < 600]
+    if len(FAILS[ip]) >= 10 or len(GLOBAL_FAILS) >= GLOBAL_FAIL_LIMIT:
+        raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+
+
+def check_admin(token: str | None, request: Request):
+    ip = request.client.host if request.client else "?"
+    now = time.time()
+    _check_throttle(ip, now)
+    if not token or not secrets.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+        FAILS[ip].append(now)
+        GLOBAL_FAILS.append(now)
+        raise HTTPException(403)
+
+
+def csv_safe(v):
+    """Stop spreadsheet formula injection: participant text starting with = + - @ would run in Excel."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
+def owns_or_new(c, pid: str, cid: str) -> bool:
+    """False if this conversation id already belongs to a different participant."""
+    other = c.execute(
+        "SELECT 1 FROM messages WHERE conversation_id=? AND participant<>? LIMIT 1", (cid, pid)
+    ).fetchone()
+    return other is None
 
 
 def me(request: Request) -> str:
@@ -103,12 +182,14 @@ class Login(BaseModel):
 def login(b: Login, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
-    FAILS[ip] = [t for t in FAILS[ip] if now - t < 600]
-    if len(FAILS[ip]) >= 10:
-        raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+    _check_throttle(ip, now)
     if not b.consent:
         raise HTTPException(400, "Please confirm that you agree to take part.")
     raw = b.identifier.strip()
+    if not raw or len(raw) > MAX_ID_LEN:
+        FAILS[ip].append(now)
+        GLOBAL_FAILS.append(now)
+        raise HTTPException(401, "Code or email not recognised.")
     pid = raw.lower()
     with closing(db()) as c, c:
         known = c.execute("SELECT 1 FROM participants WHERE id=?", (pid,)).fetchone()
@@ -118,11 +199,13 @@ def login(b: Login, request: Request):
             known = True
         if not known:
             FAILS[ip].append(now)
+            GLOBAL_FAILS.append(now)
             raise HTTPException(401, "Code or email not recognised.")
         c.execute(
             "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=? WHERE id=?",
             (now, now, pid),
         )
+    request.session.clear()  # fresh session on login
     request.session["pid"] = pid
     log_event(pid, "login")
     return {"ok": True}
@@ -148,6 +231,8 @@ class Event(BaseModel):
 def event(b: Event, pid: str = Depends(me)):
     if b.type not in EVENT_TYPES:
         raise HTTPException(400, "Unknown event type")
+    if b.conversation_id and len(b.conversation_id) > MAX_CID_LEN:
+        raise HTTPException(400, "Invalid conversation id")
     log_event(pid, b.type, b.conversation_id, (b.detail or "")[:200] or None)
     return {"ok": True}
 
@@ -163,7 +248,8 @@ def conversations(pid: str = Depends(me)):
         rows = c.execute(
             """SELECT conversation_id AS id, MIN(ts) AS t,
                       (SELECT content FROM messages m2
-                        WHERE m2.conversation_id = m.conversation_id AND m2.role='user'
+                        WHERE m2.conversation_id = m.conversation_id AND m2.participant = m.participant
+                          AND m2.role='user'
                         ORDER BY m2.id LIMIT 1) AS title
                  FROM messages m WHERE participant=?
                   AND conversation_id NOT IN
@@ -214,8 +300,12 @@ def chat(b: Chat, pid: str = Depends(me)):
     if not msg or len(msg) > 8000:
         raise HTTPException(400, "Message must be between 1 and 8000 characters")
     cid = b.conversation_id or uuid.uuid4().hex
+    if len(cid) > MAX_CID_LEN:
+        raise HTTPException(400, "Invalid conversation id")
 
     with closing(db()) as c, c:
+        if not owns_or_new(c, pid, cid):
+            raise HTTPException(403, "Not your conversation")
         used = c.execute(
             "SELECT COUNT(*) FROM messages WHERE participant=? AND role='user' AND ts>?",
             (pid, time.time() - 86400),
@@ -233,7 +323,20 @@ def chat(b: Chat, pid: str = Depends(me)):
             "INSERT INTO messages(participant, conversation_id, model, role, content, ts) VALUES (?,?,?,?,?,?)",
             (pid, cid, b.model, "user", msg, time.time()),
         )
-    messages = history + [{"role": "user", "content": msg}]
+    # Only the newest turns that fit the budget go to the model (the DB keeps everything).
+    budget = int(os.getenv("HISTORY_CHAR_LIMIT", "40000"))
+    kept = []
+    for h in reversed(history):
+        if h["content"].startswith("[error:"):
+            continue  # failed replies are bookkeeping, not conversation
+        budget -= len(h["content"])
+        if budget < 0:
+            break
+        kept.append(h)
+    kept.reverse()
+    while kept and kept[0]["role"] != "user":
+        kept.pop(0)  # start the context on a user turn
+    messages = kept + [{"role": "user", "content": msg}]
 
     def gen():
         t0, parts, err = time.time(), [], None
@@ -265,10 +368,45 @@ def chat(b: Chat, pid: str = Depends(me)):
     )
 
 
+class ParticipantBatch(BaseModel):
+    codes: list[str]
+
+
+@app.post("/admin/participants")
+def import_participants(b: ParticipantBatch, request: Request, x_admin_token: str | None = Header(None)):
+    """Load participant codes over HTTPS so the database can stay on the private network."""
+    check_admin(x_admin_token, request)
+    cleaned = {c.strip().lower() for c in b.codes if isinstance(c, str) and 0 < len(c.strip()) <= MAX_ID_LEN}
+    if not cleaned:
+        raise HTTPException(400, "No valid codes provided")
+    now = time.time()
+    with closing(db()) as c, c:
+        for pid in cleaned:
+            c.execute("INSERT OR IGNORE INTO participants(id, created_at) VALUES (?, ?)", (pid, now))
+        total = c.execute("SELECT COUNT(*) FROM participants").fetchone()[0]
+    return {"processed": len(cleaned), "total": total}
+
+
+@app.get("/admin/participants.csv")
+def export_participants(request: Request, x_admin_token: str | None = Header(None)):
+    check_admin(x_admin_token, request)
+    cols = ["id", "created_at", "consented_at", "last_login"]
+    with closing(db()) as c:
+        rows = c.execute(f"SELECT {', '.join(cols)} FROM participants ORDER BY created_at").fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="participants.csv"'},
+    )
+
+
 @app.get("/admin/export.csv")
-def export(x_admin_token: str | None = Header(None)):
-    if not x_admin_token or not secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
-        raise HTTPException(403)
+def export(request: Request, x_admin_token: str | None = Header(None)):
+    check_admin(x_admin_token, request)
     with closing(db()) as c:
         rows = c.execute(
             "SELECT id, participant, conversation_id, model, role, content, ts, latency_ms FROM messages ORDER BY id"
@@ -276,22 +414,29 @@ def export(x_admin_token: str | None = Header(None)):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(rows[0].keys() if rows else ["id", "participant", "conversation_id", "model", "role", "content", "ts", "latency_ms"])
-    w.writerows(tuple(r) for r in rows)
-    return Response(buf.getvalue(), media_type="text/csv; charset=utf-8")
+    w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="messages.csv"'},
+    )
 
 
 @app.get("/admin/events.csv")
-def export_events(x_admin_token: str | None = Header(None)):
-    if not x_admin_token or not secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
-        raise HTTPException(403)
+def export_events(request: Request, x_admin_token: str | None = Header(None)):
+    check_admin(x_admin_token, request)
     cols = ["id", "participant", "type", "conversation_id", "detail", "ts"]
     with closing(db()) as c:
         rows = c.execute(f"SELECT {', '.join(cols)} FROM events ORDER BY id").fetchall()
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(cols)
-    w.writerows(tuple(r) for r in rows)
-    return Response(buf.getvalue(), media_type="text/csv; charset=utf-8")
+    w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="events.csv"'},
+    )
 
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")

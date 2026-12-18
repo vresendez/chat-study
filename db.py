@@ -58,7 +58,7 @@ class PGConn:
     def __init__(self, url: str):
         import psycopg  # only needed when DATABASE_URL is set
 
-        self.conn = psycopg.connect(url)
+        self.conn = psycopg.connect(url, connect_timeout=10)
 
     def execute(self, sql, params=()):
         cur = self.conn.cursor()
@@ -66,7 +66,10 @@ class PGConn:
         return PGCursor(cur)
 
     def executescript(self, sql):
-        self.conn.execute(sql)
+        with self.conn.cursor() as cur:
+            cur.execute(sql)
+            while cur.nextset():
+                pass
 
     def __enter__(self):
         return self

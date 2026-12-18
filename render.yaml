@@ -1,6 +1,7 @@
 services:
   - type: web
     name: chat-study
+    region: frankfurt
     runtime: docker
     plan: starter            # no disk needed: data lives in the hosted Postgres database
     envVars:
