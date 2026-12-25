@@ -1,17 +1,18 @@
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import secrets
 import time
-import urllib.request
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager, closing
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openai import OpenAI
 from pydantic import BaseModel
@@ -21,14 +22,11 @@ from db import db, init_db
 
 load_dotenv()
 
-# Optional: accept participants straight from LimeSurvey (RemoteControl API, JSON-RPC)
-LS_RPC_URL = os.getenv("LS_RPC_URL")  # e.g. https://survey.example.edu/index.php/admin/remotecontrol
-LS_USER = os.getenv("LS_USER")
-LS_PASSWORD = os.getenv("LS_PASSWORD")
-LS_SURVEY_ID = os.getenv("LS_SURVEY_ID")
-
 DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "100"))  # user messages per participant per 24h
 ADMIN_TOKEN = os.environ["ADMIN_TOKEN"]
+SESSION_SECRET = os.getenv("SESSION_SECRET") or os.environ["SECRET_KEY"]
+SURVEY_SECRET = os.getenv("SURVEY_SECRET", "")
+HTTPS_ONLY = os.getenv("HTTPS_ONLY", "1") == "1"
 MODELS = json.load(open("models.json"))
 
 poe = OpenAI(api_key=os.environ["POE_API_KEY"], base_url="https://api.poe.com/v1")
@@ -60,7 +58,7 @@ async def security_headers(request: Request, call_next):
     resp = await call_next(request)
     for k, v in SECURITY_HEADERS.items():
         resp.headers.setdefault(k, v)
-    if os.getenv("HTTPS_ONLY") == "1":
+    if HTTPS_ONLY:
         resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if request.url.path.startswith(("/api/", "/admin/")):
         resp.headers.setdefault("Cache-Control", "no-store")
@@ -69,8 +67,8 @@ async def security_headers(request: Request, call_next):
 
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.environ["SECRET_KEY"],
-    https_only=os.getenv("HTTPS_ONLY") == "1",
+    secret_key=SESSION_SECRET,
+    https_only=HTTPS_ONLY,
     max_age=60 * 60 * 24 * 14,
     same_site="lax",
 )
@@ -86,39 +84,14 @@ def healthz():
         raise HTTPException(503, "Database unavailable")
 
 
-def _ls_rpc(method: str, params: list):
-    req = urllib.request.Request(
-        LS_RPC_URL,
-        data=json.dumps({"method": method, "params": params, "id": 1}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.load(r)["result"]
-
-
-def limesurvey_has_token(token: str) -> bool:
-    """True if this participant token exists in the LimeSurvey survey. Never raises."""
-    if not (LS_RPC_URL and LS_USER and LS_PASSWORD and LS_SURVEY_ID and token):
-        return False
-    try:
-        key = _ls_rpc("get_session_key", [LS_USER, LS_PASSWORD])
-        if not isinstance(key, str):
-            return False
-        try:
-            res = _ls_rpc("list_participants", [key, int(LS_SURVEY_ID), 0, 1, False, False, {"token": token}])
-        finally:
-            _ls_rpc("release_session_key", [key])
-        return isinstance(res, list) and any(str(p.get("token", "")).lower() == token.lower() for p in res)
-    except Exception as e:
-        print(f"[limesurvey error] {type(e).__name__}: {e}", flush=True)
-        return False
-
-# ponytail: in-memory login throttle keyed by client IP; behind a proxy every
+# In-memory auth throttle keyed by client IP; behind a proxy every
 # visitor shares one IP, so pass the real IP through (uvicorn --proxy-headers)
 FAILS = defaultdict(list)
 # X-Forwarded-For can be spoofed to dodge the per-IP limit, so also cap failures site-wide.
 GLOBAL_FAILS: list[float] = []
 GLOBAL_FAIL_LIMIT = int(os.getenv("GLOBAL_FAIL_LIMIT", "200"))  # per 10 minutes
+MAX_PID_LEN = 64
+MAX_EMAIL_LEN = 255
 MAX_ID_LEN = 200
 MAX_CID_LEN = 64
 
@@ -161,7 +134,27 @@ def me(request: Request) -> str:
     pid = request.session.get("pid")
     if not pid:
         raise HTTPException(401, "Not logged in")
+    with closing(db()) as c:
+        active = c.execute(
+            "SELECT 1 FROM allowed_participants WHERE pid_code = ? AND is_active = TRUE",
+            (pid,),
+        ).fetchone()
+    if not active:
+        request.session.clear()
+        raise HTTPException(401, "Not logged in")
     return pid
+
+
+def _sync_participant_row(c, pid: str, now: float):
+    """Keep the participants table in sync so messages.participant FK and study timestamps stay valid."""
+    c.execute(
+        "INSERT OR IGNORE INTO participants(id, created_at, consented_at, last_login) VALUES (?,?,?,?)",
+        (pid, now, now, now),
+    )
+    c.execute(
+        "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=? WHERE id=?",
+        (now, now, pid),
+    )
 
 
 def log_event(pid: str | None, type_: str, cid: str | None = None, detail: str | None = None):
@@ -173,9 +166,58 @@ def log_event(pid: str | None, type_: str, cid: str | None = None, detail: str |
         )
 
 
+@app.get("/api/activate")
+def activate(
+    request: Request,
+    pid: str | None = None,
+    email: str | None = None,
+    sig: str | None = None,
+):
+    ip = request.client.host if request.client else "?"
+    now = time.time()
+    _check_throttle(ip, now)
+    if not pid or not email or not sig:
+        raise HTTPException(400, "Missing required parameters: pid, email, and sig.")
+    if len(pid) > MAX_PID_LEN or len(email) > MAX_EMAIL_LEN:
+        raise HTTPException(400, "Invalid parameter length.")
+    if not SURVEY_SECRET:
+        print("[config error] SURVEY_SECRET is not set", flush=True)
+        raise HTTPException(503, "Activation is not configured.")
+
+    expected = hashlib.sha1(f"{pid}{email}{SURVEY_SECRET}".encode("utf-8")).hexdigest().lower()
+    if not hmac.compare_digest(sig.lower(), expected):
+        FAILS[ip].append(now)
+        GLOBAL_FAILS.append(now)
+        raise HTTPException(403, "Invalid or tampered access link.")
+
+    with closing(db()) as c, c:
+        try:
+            c.execute(
+                "INSERT INTO allowed_participants (pid_code, email, is_active) VALUES (?, LOWER(?), TRUE) "
+                "ON CONFLICT (pid_code) DO NOTHING",
+                (pid, email),
+            )
+        except Exception as e:
+            if "unique" in str(e).lower():
+                raise HTTPException(409, "This email is already registered with a different access code.")
+            raise
+        row = c.execute(
+            "SELECT pid_code, is_active FROM allowed_participants WHERE pid_code = ?",
+            (pid,),
+        ).fetchone()
+        if not row or not row["is_active"]:
+            raise HTTPException(403, "Invalid or tampered access link.")
+        _sync_participant_row(c, row["pid_code"], now)
+
+    request.session.clear()
+    request.session["pid"] = row["pid_code"]
+    log_event(row["pid_code"], "activate")
+    return RedirectResponse(url="/", status_code=303)
+
+
 class Login(BaseModel):
-    identifier: str
-    consent: bool
+    pid: str
+    email: str
 
 
 @app.post("/api/login")
@@ -183,37 +225,33 @@ def login(b: Login, request: Request):
     ip = request.client.host if request.client else "?"
     now = time.time()
     _check_throttle(ip, now)
-    if not b.consent:
-        raise HTTPException(400, "Please confirm that you agree to take part.")
-    raw = b.identifier.strip()
-    if not raw or len(raw) > MAX_ID_LEN:
+    pid = b.pid.strip()
+    email = b.email.strip()
+    if not pid or not email or len(pid) > MAX_PID_LEN or len(email) > MAX_EMAIL_LEN:
         FAILS[ip].append(now)
         GLOBAL_FAILS.append(now)
-        raise HTTPException(401, "Code or email not recognised.")
-    pid = raw.lower()
+        raise HTTPException(403, "Invalid access code or email.")
     with closing(db()) as c, c:
-        known = c.execute("SELECT 1 FROM participants WHERE id=?", (pid,)).fetchone()
-        if not known and limesurvey_has_token(raw):
-            # first visit from LimeSurvey: register the participant automatically
-            c.execute("INSERT OR IGNORE INTO participants(id, created_at) VALUES (?,?)", (pid, now))
-            known = True
-        if not known:
+        row = c.execute(
+            "SELECT pid_code FROM allowed_participants WHERE pid_code = ? AND LOWER(email) = LOWER(?) AND is_active = TRUE",
+            (pid, email),
+        ).fetchone()
+        if not row:
             FAILS[ip].append(now)
             GLOBAL_FAILS.append(now)
-            raise HTTPException(401, "Code or email not recognised.")
-        c.execute(
-            "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=? WHERE id=?",
-            (now, now, pid),
-        )
+            raise HTTPException(403, "Invalid access code or email.")
+        _sync_participant_row(c, row["pid_code"], now)
     request.session.clear()  # fresh session on login
-    request.session["pid"] = pid
-    log_event(pid, "login")
-    return {"ok": True}
+    request.session["pid"] = row["pid_code"]
+    log_event(row["pid_code"], "login")
+    return {"ok": True, "pid_code": row["pid_code"]}
 
 
 @app.post("/api/logout")
 def logout(request: Request):
-    log_event(request.session.get("pid"), "logout")
+    pid = request.session.get("pid")
+    if pid:
+        log_event(pid, "logout")
     request.session.clear()
     return {"ok": True}
 
@@ -239,7 +277,7 @@ def event(b: Event, pid: str = Depends(me)):
 
 @app.get("/api/me")
 def whoami(pid: str = Depends(me)):
-    return {"participant": pid, "models": MODELS}
+    return {"participant": pid, "pid_code": pid, "models": MODELS}
 
 
 @app.get("/api/conversations")

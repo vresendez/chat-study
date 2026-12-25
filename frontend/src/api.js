@@ -17,8 +17,8 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  login: (identifier, consent) =>
-    request("/api/login", { method: "POST", body: JSON.stringify({ identifier, consent }) }),
+  login: (pid, email) =>
+    request("/api/login", { method: "POST", body: JSON.stringify({ pid, email }) }),
   logout: () => request("/api/logout", { method: "POST" }),
   me: () => request("/api/me"),
   conversations: () => request("/api/conversations"),

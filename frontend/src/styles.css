@@ -24,7 +24,7 @@ button {
 button:hover:not(:disabled) { background: var(--red-dark); }
 button:disabled { opacity: .4; cursor: not-allowed; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid var(--red); outline-offset: 2px; }
-input[type="text"], input:not([type]), textarea, select {
+input[type="text"], input[type="email"], input:not([type]), textarea, select {
   width: 100%; background: #fff; border: 2px solid var(--black);
   border-radius: 0; padding: 12px; outline: none;
 }
@@ -42,9 +42,13 @@ input:focus, textarea:focus, select:focus { border-color: var(--red); }
 .card .logo { width: 120px; justify-self: start; }
 .card h1 { margin: 0; font-size: 1.7rem; font-weight: 800; text-transform: uppercase; letter-spacing: -.01em; line-height: 1.1; }
 .card h1 span { color: var(--red); }
-.card .muted { margin: 0; }
-.check { display: flex; gap: 10px; align-items: center; font-size: .85rem; color: var(--muted); }
-.check input { accent-color: var(--red); width: 18px; height: 18px; }
+.card .muted { margin: 0; font-size: .9rem; line-height: 1.45; }
+.notice {
+  margin: 0; padding: 10px 12px; background: var(--soft); border-left: 3px solid var(--red);
+  font-size: .82rem; color: var(--text); line-height: 1.45;
+}
+.field { display: grid; gap: 6px; }
+.field span { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--text); }
 
 /* Layout */
 .layout { display: grid; grid-template-columns: 290px 1fr; height: 100vh; }

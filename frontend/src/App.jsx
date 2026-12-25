@@ -36,21 +36,17 @@ const Icon = {
 };
 
 function Login({ onDone }) {
-  // Participants arriving from LimeSurvey: https://SITE/?pid=<their ID>[&consent=1]
-  const [link] = useState(() => {
-    const p = new URLSearchParams(window.location.search);
-    return { id: p.get("pid") || p.get("code") || "", consent: p.get("consent") === "1" };
-  });
-  const [identifier, setIdentifier] = useState(link.id);
-  const [consent, setConsent] = useState(link.consent);
+  const [pid, setPid] = useState("");
+  const [email, setEmail] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  async function doLogin(id, agreed) {
+  async function submit(e) {
+    e.preventDefault();
     setError("");
     setBusy(true);
     try {
-      await api.login(id, agreed);
+      await api.login(pid.trim(), email.trim());
       onDone();
     } catch (err) {
       setError(err.message);
@@ -59,39 +55,45 @@ function Login({ onDone }) {
     }
   }
 
-  useEffect(() => {
-    if (!link.id) return;
-    // keep the participant ID out of the address bar and browser history
-    window.history.replaceState({}, "", window.location.pathname);
-    // if the survey already collected consent, continue straight into the chat
-    if (link.consent) doLogin(link.id, true);
-  }, []);
-
-  function submit(e) {
-    e.preventDefault();
-    doLogin(identifier, consent);
-  }
-
   return (
     <main className="login">
       <form className="card" onSubmit={submit}>
         <img className="logo" src="/logo.png" alt="Public Tech Media Lab" />
         <h1>Newsroom <span>Chat Lab</span></h1>
-        <p className="muted">Enter your participant code or email to begin.</p>
-        <input
-          id="identifier"
-          placeholder="Code or email"
-          value={identifier}
-          onChange={(e) => setIdentifier(e.target.value)}
-          autoFocus
-        />
-        <label className="check">
-          <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-          I agree to take part in this study.
+        <p className="muted">
+          Returning participants can sign in below with their Access Code (PID) and Email.
+        </p>
+        <p className="notice">
+          Access is restricted to study participants. You must complete the study survey first to receive your personal access code.
+        </p>
+        <label className="field" htmlFor="pid">
+          <span>Access Code (PID)</span>
+          <input
+            id="pid"
+            type="text"
+            placeholder="e.g. P12345"
+            autoComplete="off"
+            value={pid}
+            onChange={(e) => setPid(e.target.value)}
+            autoFocus
+            required
+          />
+        </label>
+        <label className="field" htmlFor="email">
+          <span>Email</span>
+          <input
+            id="email"
+            type="email"
+            placeholder="you@example.com"
+            autoComplete="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+          />
         </label>
         {error && <p className="error">{error}</p>}
-        <button id="login-btn" disabled={busy || !identifier.trim() || !consent}>
-          {busy ? "Checking…" : "Start"}
+        <button id="login-btn" disabled={busy || !pid.trim() || !email.trim()}>
+          {busy ? "Checking…" : "Sign in"}
         </button>
       </form>
     </main>
@@ -304,7 +306,7 @@ export default function App() {
   if (!state.me) return <Login onDone={refresh} />;
   return (
     <Chat
-      participant={state.me.participant}
+      participant={state.me.pid_code || state.me.participant}
       models={state.me.models}
       onLogout={async () => {
         await api.logout();

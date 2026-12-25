@@ -1,3 +1,11 @@
+CREATE TABLE IF NOT EXISTS allowed_participants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pid_code VARCHAR(64) UNIQUE NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  is_active BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS participants (
   id TEXT PRIMARY KEY,          -- lowercased code or email, imported from the survey
   created_at REAL,
