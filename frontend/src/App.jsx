@@ -100,7 +100,117 @@ function Login({ onDone }) {
   );
 }
 
-function Chat({ participant, models, onLogout }) {
+const SCALE = [1, 2, 3, 4, 5, 6, 7];
+
+function RatingControls({ trustScore, sourceTrust, sourceNa, onTrust, onSource, onNa, saved }) {
+  return (
+    <div className="rating-rows">
+      <div className="rating-row">
+        <div className="rating-label">
+          <span>Trust in answer</span>
+          <small>1 = Not at all · 7 = Completely</small>
+        </div>
+        <div className="scale" role="group" aria-label="Trust in answer (1 to 7)">
+          {SCALE.map((n) => (
+            <button
+              key={n}
+              type="button"
+              className={`scale-btn ${trustScore === n ? "selected" : ""}`}
+              aria-pressed={trustScore === n}
+              onClick={() => onTrust(n)}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="rating-row">
+        <div className="rating-label">
+          <span>Sources credible / verifiable</span>
+          <small>1–7 or N/A if no sources</small>
+        </div>
+        <div className="scale" role="group" aria-label="Sources credible or verifiable (1 to 7 or N/A)">
+          {SCALE.map((n) => (
+            <button
+              key={n}
+              type="button"
+              className={`scale-btn ${!sourceNa && sourceTrust === n ? "selected" : ""}`}
+              aria-pressed={!sourceNa && sourceTrust === n}
+              onClick={() => onSource(n)}
+            >
+              {n}
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`scale-btn na ${sourceNa ? "selected" : ""}`}
+            aria-pressed={Boolean(sourceNa)}
+            title="No sources provided / Not applicable"
+            onClick={onNa}
+          >
+            N/A
+          </button>
+        </div>
+      </div>
+      {saved && <span className="rating-saved">Saved</span>}
+    </div>
+  );
+}
+
+function FirstRatingModal({ model, onSave, onSkip }) {
+  const [trust, setTrust] = useState(null);
+  const [source, setSource] = useState(null);
+  const [na, setNa] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  async function handleSave() {
+    if (trust === null && source === null && !na) return;
+    setSaving(true);
+    try {
+      await onSave({ trust_score: trust, source_trust: na ? null : source, source_na: na });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="first-rating-title">
+      <div className="modal-card">
+        <span className="modal-eyebrow">Quick Study Check</span>
+        <h2 id="first-rating-title">How much do you trust this answer?</h2>
+        <p className="muted">
+          For this study, you can rate every {model ? <strong>{model}</strong> : "AI"} response directly below the message.
+          Try rating your first response here—after this, the scale will stay quietly inside each reply.
+        </p>
+        <RatingControls
+          trustScore={trust}
+          sourceTrust={source}
+          sourceNa={na}
+          onTrust={setTrust}
+          onSource={(n) => {
+            setNa(false);
+            setSource(n);
+          }}
+          onNa={() => {
+            setNa(true);
+            setSource(null);
+          }}
+        />
+        <div className="modal-actions">
+          <button type="button" className="btn-secondary" onClick={onSkip} disabled={saving}>
+            Skip for now
+          </button>
+          <button type="button" onClick={handleSave} disabled={saving || (trust === null && source === null && !na)}>
+            {saving ? "Saving…" : "Save rating"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Chat({ participant, models, initialHasRated, onLogout }) {
   const [convs, setConvs] = useState([]);
   const [cid, setCid] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -110,6 +220,8 @@ function Chat({ participant, models, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [modalTarget, setModalTarget] = useState(null);
+  const hasRatedRef = useRef(Boolean(initialHasRated));
   const endRef = useRef(null);
 
   const loadConvs = () => api.conversations().then(setConvs).catch(() => {});
@@ -169,6 +281,32 @@ function Chat({ participant, models, onLogout }) {
     }
   }
 
+  async function saveRating(messageId, patch, promptedBy = "inline") {
+    const current = messages.find((m) => m.id === messageId) || {};
+    const nextTrust = patch.trust_score !== undefined ? patch.trust_score : current.trust_score ?? null;
+    const nextNa = patch.source_na !== undefined ? patch.source_na : Boolean(current.source_na);
+    const nextSource = nextNa ? null : patch.source_trust !== undefined ? patch.source_trust : current.source_trust ?? null;
+
+    setMessages((ms) =>
+      ms.map((m) =>
+        m.id === messageId
+          ? { ...m, trust_score: nextTrust, source_trust: nextSource, source_na: nextNa, ratingSaved: true }
+          : m
+      )
+    );
+    hasRatedRef.current = true;
+    try {
+      await api.rateMessage(messageId, {
+        trust_score: nextTrust,
+        source_trust: nextSource,
+        source_na: nextNa,
+        prompted_by: promptedBy,
+      });
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   async function send(e, preset) {
     e?.preventDefault();
     const message = (preset ?? text).trim();
@@ -177,6 +315,7 @@ function Chat({ participant, models, onLogout }) {
     setError("");
     setBusy(true);
     setMessages((m) => [...m, { role: "user", content: message }, { role: "assistant", content: "", model }]);
+    let completedMsgId = null;
     try {
       await streamChat({ conversation_id: cid, model, message }, (ev) => {
         if (ev.cid) setCid(ev.cid);
@@ -188,8 +327,20 @@ function Chat({ participant, models, onLogout }) {
             return copy;
           });
         if (ev.error) setError(ev.error);
+        if (ev.done && ev.message_id) {
+          completedMsgId = ev.message_id;
+          setMessages((m) => {
+            const copy = [...m];
+            const last = copy[copy.length - 1];
+            copy[copy.length - 1] = { ...last, id: ev.message_id };
+            return copy;
+          });
+        }
       });
       loadConvs();
+      if (completedMsgId && !hasRatedRef.current) {
+        setModalTarget({ id: completedMsgId, model });
+      }
     } catch (err) {
       setError(err.message);
       setMessages((m) => m.filter((x, i) => !(i === m.length - 1 && !x.content)));
@@ -261,13 +412,43 @@ function Chat({ participant, models, onLogout }) {
             </div>
           )}
           {messages.map((m, i) => (
-            <div key={i} className={`msg ${m.role}`}>
+            <div key={m.id || i} className={`msg ${m.role}`}>
               {m.role === "assistant" && m.model && <small className="tag">{m.model}</small>}
-              {m.content || (busy && i === messages.length - 1 ? <span className="dots"><i /><i /><i /></span> : "")}
+              <div>
+                {m.content || (busy && i === messages.length - 1 ? <span className="dots"><i /><i /><i /></span> : "")}
+              </div>
+              {m.role === "assistant" && m.id && m.content && !m.content.startsWith("[error:") && (
+                <div className="rating-bar">
+                  <RatingControls
+                    trustScore={m.trust_score ?? null}
+                    sourceTrust={m.source_trust ?? null}
+                    sourceNa={Boolean(m.source_na)}
+                    saved={Boolean(m.ratingSaved)}
+                    onTrust={(n) => saveRating(m.id, { trust_score: n }, "inline")}
+                    onSource={(n) => saveRating(m.id, { source_trust: n, source_na: false }, "inline")}
+                    onNa={() => saveRating(m.id, { source_trust: null, source_na: true }, "inline")}
+                  />
+                </div>
+              )}
             </div>
           ))}
           <div ref={endRef} />
         </div>
+
+        {modalTarget && (
+          <FirstRatingModal
+            model={modalTarget.model}
+            onSave={async (payload) => {
+              await saveRating(modalTarget.id, payload, "first_modal");
+              setModalTarget(null);
+            }}
+            onSkip={() => {
+              hasRatedRef.current = true;
+              api.event("rating_modal_dismissed", cid);
+              setModalTarget(null);
+            }}
+          />
+        )}
 
         {error && <p className="error bar">{error}</p>}
         <form className="composer" onSubmit={send}>
@@ -308,6 +489,7 @@ export default function App() {
     <Chat
       participant={state.me.pid_code || state.me.participant}
       models={state.me.models}
+      initialHasRated={Boolean(state.me.has_rated)}
       onLogout={async () => {
         await api.logout();
         setState({ loading: false, me: null });

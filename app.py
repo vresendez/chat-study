@@ -5,6 +5,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import time
 import urllib.request
@@ -236,6 +237,11 @@ def verify_limesurvey_response(rid: int, pid: str, email: str) -> bool:
         return False
 
 
+def _strip_tags(val: str | None) -> str:
+    """Strip accidental WYSIWYG tags (like LimeSurvey's <badge>...</badge>) from query params."""
+    return re.sub(r"<[^>]+>", "", val or "").strip()
+
+
 @app.get("/api/activate")
 def activate(
     request: Request,
@@ -247,6 +253,10 @@ def activate(
     ip = request.client.host if request.client else "?"
     now = time.time()
     _check_throttle(ip, now)
+    pid = _strip_tags(pid)
+    email = _strip_tags(email)
+    rid = _strip_tags(rid)
+    sig = _strip_tags(sig)
     if not pid or not email or (not rid and not sig):
         raise HTTPException(400, "Missing required parameters: pid, email, and rid (or sig).")
     if len(pid) > MAX_PID_LEN or len(email) > MAX_EMAIL_LEN:
@@ -259,12 +269,10 @@ def activate(
             rid_int = int(rid)
         except ValueError:
             raise HTTPException(400, "Invalid response id.")
-        if rid_int <= 0 or not verify_limesurvey_response(rid_int, pid.strip(), email.strip()):
+        if rid_int <= 0 or not verify_limesurvey_response(rid_int, pid, email):
             FAILS[ip].append(now)
             GLOBAL_FAILS.append(now)
             raise HTTPException(403, "Invalid or tampered access link.")
-        pid = pid.strip()
-        email = email.strip()
     else:
         if not SURVEY_SECRET:
             print("[config error] SURVEY_SECRET is not set", flush=True)
@@ -341,7 +349,7 @@ def logout(request: Request):
     return {"ok": True}
 
 
-EVENT_TYPES = {"new_chat", "open_chat", "model_change", "download_chat", "page_view"}
+EVENT_TYPES = {"new_chat", "open_chat", "model_change", "download_chat", "page_view", "rating_modal_dismissed"}
 
 
 class Event(BaseModel):
@@ -362,7 +370,15 @@ def event(b: Event, pid: str = Depends(me)):
 
 @app.get("/api/me")
 def whoami(pid: str = Depends(me)):
-    return {"participant": pid, "pid_code": pid, "models": MODELS}
+    with closing(db()) as c:
+        rated = c.execute("SELECT 1 FROM message_ratings WHERE participant=? LIMIT 1", (pid,)).fetchone()
+        dismissed = (
+            rated
+            or c.execute(
+                "SELECT 1 FROM events WHERE participant=? AND type='rating_modal_dismissed' LIMIT 1", (pid,)
+            ).fetchone()
+        )
+    return {"participant": pid, "pid_code": pid, "models": MODELS, "has_rated": bool(dismissed)}
 
 
 @app.get("/api/conversations")
@@ -374,10 +390,10 @@ def conversations(pid: str = Depends(me)):
                         WHERE m2.conversation_id = m.conversation_id AND m2.participant = m.participant
                           AND m2.role='user'
                         ORDER BY m2.id LIMIT 1) AS title
-                 FROM messages m WHERE participant=?
-                  AND conversation_id NOT IN
+                 FROM messages m WHERE m.participant=?
+                  AND m.conversation_id NOT IN
                       (SELECT conversation_id FROM hidden_conversations WHERE participant=?)
-                 GROUP BY conversation_id ORDER BY t DESC""",
+                 GROUP BY m.conversation_id, m.participant ORDER BY t DESC""",
             (pid, pid),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -387,7 +403,12 @@ def conversations(pid: str = Depends(me)):
 def conversation(cid: str, pid: str = Depends(me)):
     with closing(db()) as c:
         rows = c.execute(
-            "SELECT role, content, model FROM messages WHERE participant=? AND conversation_id=? ORDER BY id",
+            """SELECT m.id, m.role, m.content, m.model,
+                      r.trust_score, r.source_trust, r.source_na
+                 FROM messages m
+                 LEFT JOIN message_ratings r ON r.message_id = m.id
+                WHERE m.participant=? AND m.conversation_id=?
+                ORDER BY m.id""",
             (pid, cid),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -462,7 +483,7 @@ def chat(b: Chat, pid: str = Depends(me)):
     messages = kept + [{"role": "user", "content": msg}]
 
     def gen():
-        t0, parts, err = time.time(), [], None
+        t0, parts, err, msg_id = time.time(), [], None, None
         yield sse({"cid": cid})
         try:
             stream = poe.chat.completions.create(model=b.model, messages=messages, stream=True)
@@ -472,7 +493,8 @@ def chat(b: Chat, pid: str = Depends(me)):
                     parts.append(d)
                     yield sse({"t": d})
         except Exception as e:
-            err = type(e).__name__
+            code = getattr(e, "status_code", None)
+            err = f"{type(e).__name__}({code})" if code else type(e).__name__
             print(f"[poe error] model={b.model} {err}: {e}", flush=True)
             yield sse({"error": "The model did not respond. Try again or pick another model."})
         finally:
@@ -480,15 +502,97 @@ def chat(b: Chat, pid: str = Depends(me)):
             text = "".join(parts)
             if text or err:
                 with closing(db()) as c, c:
-                    c.execute(
-                        "INSERT INTO messages(participant, conversation_id, model, role, content, ts, latency_ms) VALUES (?,?,?,?,?,?,?)",
+                    row = c.execute(
+                        "INSERT INTO messages(participant, conversation_id, model, role, content, ts, latency_ms) "
+                        "VALUES (?,?,?,?,?,?,?) RETURNING id",
                         (pid, cid, b.model, "assistant", text or f"[error: {err}]", time.time(), int((time.time() - t0) * 1000)),
-                    )
-        yield sse({"done": True})
+                    ).fetchone()
+                    if row and text:
+                        msg_id = row[0]
+        yield sse({"done": True, "message_id": msg_id})
 
     return StreamingResponse(
         gen(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"}
     )
+
+
+class MessageRating(BaseModel):
+    trust_score: int | None = None
+    source_trust: int | None = None
+    source_na: bool = False
+    prompted_by: str = "inline"
+
+
+@app.post("/api/messages/{message_id}/rating")
+def rate_message(message_id: int, b: MessageRating, pid: str = Depends(me)):
+    if b.prompted_by not in ("inline", "first_modal"):
+        raise HTTPException(400, "Invalid prompted_by value")
+    if b.trust_score is not None and not (1 <= b.trust_score <= 7):
+        raise HTTPException(400, "trust_score must be between 1 and 7")
+    if b.source_trust is not None and not (1 <= b.source_trust <= 7):
+        raise HTTPException(400, "source_trust must be between 1 and 7")
+    source_trust = None if b.source_na else b.source_trust
+    if b.trust_score is None and source_trust is None and not b.source_na:
+        raise HTTPException(400, "Provide at least one rating")
+
+    now = time.time()
+    with closing(db()) as c, c:
+        msg = c.execute(
+            "SELECT id, conversation_id, model FROM messages WHERE id=? AND participant=? AND role='assistant'",
+            (message_id, pid),
+        ).fetchone()
+        if not msg:
+            raise HTTPException(404, "Message not found")
+
+        existing = c.execute(
+            "SELECT trust_score, source_trust, source_na FROM message_ratings WHERE message_id=?",
+            (message_id,),
+        ).fetchone()
+        final_trust = b.trust_score if b.trust_score is not None else (existing["trust_score"] if existing else None)
+        if b.source_na:
+            final_source, final_na = None, True
+        elif b.source_trust is not None:
+            final_source, final_na = b.source_trust, False
+        elif existing:
+            final_source, final_na = existing["source_trust"], bool(existing["source_na"])
+        else:
+            final_source, final_na = None, False
+
+        c.execute(
+            """INSERT INTO message_ratings
+                 (message_id, participant, conversation_id, model, trust_score, source_trust, source_na, prompted_by, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT (message_id) DO UPDATE SET
+                 trust_score = EXCLUDED.trust_score,
+                 source_trust = EXCLUDED.source_trust,
+                 source_na = EXCLUDED.source_na,
+                 updated_at = EXCLUDED.updated_at""",
+            (
+                message_id,
+                pid,
+                msg["conversation_id"],
+                msg["model"],
+                final_trust,
+                final_source,
+                final_na,
+                b.prompted_by,
+                now,
+                now,
+            ),
+        )
+    log_event(
+        pid,
+        "rate_message",
+        msg["conversation_id"],
+        json.dumps({"mid": message_id, "trust": final_trust, "source": "na" if final_na else final_source, "via": b.prompted_by}),
+    )
+    return {
+        "ok": True,
+        "message_id": message_id,
+        "trust_score": final_trust,
+        "source_trust": final_source,
+        "source_na": final_na,
+    }
 
 
 class ParticipantBatch(BaseModel):
@@ -530,18 +634,66 @@ def export_participants(request: Request, x_admin_token: str | None = Header(Non
 @app.get("/admin/export.csv")
 def export(request: Request, x_admin_token: str | None = Header(None)):
     check_admin(x_admin_token, request)
+    cols = [
+        "id",
+        "participant",
+        "conversation_id",
+        "model",
+        "role",
+        "content",
+        "ts",
+        "latency_ms",
+        "trust_score",
+        "source_trust",
+        "source_na",
+        "prompted_by",
+        "rated_at",
+    ]
     with closing(db()) as c:
         rows = c.execute(
-            "SELECT id, participant, conversation_id, model, role, content, ts, latency_ms FROM messages ORDER BY id"
+            """SELECT m.id, m.participant, m.conversation_id, m.model, m.role, m.content, m.ts, m.latency_ms,
+                      r.trust_score, r.source_trust, r.source_na, r.prompted_by, r.updated_at AS rated_at
+                 FROM messages m
+                 LEFT JOIN message_ratings r ON r.message_id = m.id
+                ORDER BY m.id"""
         ).fetchall()
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(rows[0].keys() if rows else ["id", "participant", "conversation_id", "model", "role", "content", "ts", "latency_ms"])
+    w.writerow(cols)
     w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
     return Response(
         buf.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="messages.csv"'},
+    )
+
+
+@app.get("/admin/ratings.csv")
+def export_ratings(request: Request, x_admin_token: str | None = Header(None)):
+    check_admin(x_admin_token, request)
+    cols = [
+        "id",
+        "message_id",
+        "participant",
+        "conversation_id",
+        "model",
+        "trust_score",
+        "source_trust",
+        "source_na",
+        "prompted_by",
+        "created_at",
+        "updated_at",
+    ]
+    with closing(db()) as c:
+        rows = c.execute(f"SELECT {', '.join(cols)} FROM message_ratings ORDER BY id").fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="ratings.csv"'},
     )
 
 
