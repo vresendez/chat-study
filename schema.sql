@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS participants (
   id TEXT PRIMARY KEY,          -- lowercased code or email, imported from the survey
   created_at REAL,
   consented_at REAL,
-  last_login REAL
+  last_login REAL,
+  lang TEXT DEFAULT 'en'
 );
 
 CREATE TABLE IF NOT EXISTS messages (

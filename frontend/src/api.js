@@ -26,6 +26,8 @@ export const api = {
   deleteConversation: (id) => request(`/api/conversations/${id}`, { method: "DELETE" }),
   rateMessage: (messageId, payload) =>
     request(`/api/messages/${messageId}/rating`, { method: "POST", body: JSON.stringify(payload) }),
+  setLanguage: (lang) =>
+    request("/api/language", { method: "POST", body: JSON.stringify({ lang }) }),
   // fire-and-forget: record a UI interaction for the study dataset
   event: (type, conversation_id = null, detail = null) =>
     request("/api/event", { method: "POST", body: JSON.stringify({ type, conversation_id, detail }) }).catch(() => {}),

@@ -10,8 +10,11 @@ CREATE TABLE IF NOT EXISTS participants (
   id TEXT PRIMARY KEY,          -- lowercased code or email, imported from the survey
   created_at DOUBLE PRECISION,
   consented_at DOUBLE PRECISION,
-  last_login DOUBLE PRECISION
+  last_login DOUBLE PRECISION,
+  lang TEXT DEFAULT 'en'
 );
+
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'en';
 
 CREATE TABLE IF NOT EXISTS messages (
   id BIGSERIAL PRIMARY KEY,

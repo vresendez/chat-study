@@ -91,6 +91,11 @@ def db():
 
 
 def init_db():
-    schema = "schema_pg.sql" if os.getenv("DATABASE_URL") else "schema.sql"
+    is_pg = bool(os.getenv("DATABASE_URL"))
+    schema = "schema_pg.sql" if is_pg else "schema.sql"
     with closing(db()) as c, c:
         c.executescript(open(schema).read())
+        if not is_pg:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(participants)").fetchall()}
+            if "lang" not in cols:
+                c.execute("ALTER TABLE participants ADD COLUMN lang TEXT DEFAULT 'en'")

@@ -1,11 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { api, streamChat } from "./api.js";
+import { COPY, LANGS, detectInitialLang, normalizeLang, translateError } from "./i18n.js";
 
-const STARTERS = [
-  "Summarize the main arguments in a news story I paste in.",
-  "Suggest five interview questions for a local city council reporter.",
-  "Explain how to verify a viral photo before publishing it.",
-];
+function LangSwitch({ lang, onChange }) {
+  return (
+    <div className="lang-switch" role="group" aria-label="Language">
+      {LANGS.map((code) => (
+        <button
+          key={code}
+          type="button"
+          className={lang === code ? "active" : ""}
+          aria-pressed={lang === code}
+          onClick={() => onChange(code)}
+        >
+          {code.toUpperCase()}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 const Icon = {
   download: (
@@ -35,7 +48,8 @@ const Icon = {
   ),
 };
 
-function Login({ onDone }) {
+function Login({ lang, onLangChange, onDone }) {
+  const t = COPY[lang] || COPY.en;
   const [pid, setPid] = useState("");
   const [email, setEmail] = useState("");
   const [error, setError] = useState("");
@@ -49,7 +63,7 @@ function Login({ onDone }) {
       await api.login(pid.trim(), email.trim());
       onDone();
     } catch (err) {
-      setError(err.message);
+      setError(translateError(lang, err.message));
     } finally {
       setBusy(false);
     }
@@ -58,20 +72,19 @@ function Login({ onDone }) {
   return (
     <main className="login">
       <form className="card" onSubmit={submit}>
-        <img className="logo" src="/logo.png" alt="Public Tech Media Lab" />
+        <div className="card-top">
+          <img className="logo" src="/logo.png" alt="Public Tech Media Lab" />
+          <LangSwitch lang={lang} onChange={onLangChange} />
+        </div>
         <h1>Newsroom <span>Chat Lab</span></h1>
-        <p className="muted">
-          Returning participants can sign in below with their Access Code (PID) and Email.
-        </p>
-        <p className="notice">
-          Access is restricted to study participants. You must complete the study survey first to receive your personal access code.
-        </p>
+        <p className="muted">{t.loginSubtitle}</p>
+        <p className="notice">{t.loginNotice}</p>
         <label className="field" htmlFor="pid">
-          <span>Access Code (PID)</span>
+          <span>{t.pidLabel}</span>
           <input
             id="pid"
             type="text"
-            placeholder="e.g. P12345"
+            placeholder={t.pidPlaceholder}
             autoComplete="off"
             value={pid}
             onChange={(e) => setPid(e.target.value)}
@@ -80,11 +93,11 @@ function Login({ onDone }) {
           />
         </label>
         <label className="field" htmlFor="email">
-          <span>Email</span>
+          <span>{t.emailLabel}</span>
           <input
             id="email"
             type="email"
-            placeholder="you@example.com"
+            placeholder={t.emailPlaceholder}
             autoComplete="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
@@ -93,7 +106,7 @@ function Login({ onDone }) {
         </label>
         {error && <p className="error">{error}</p>}
         <button id="login-btn" disabled={busy || !pid.trim() || !email.trim()}>
-          {busy ? "Checking…" : "Sign in"}
+          {busy ? t.checking : t.signIn}
         </button>
       </form>
     </main>
@@ -102,15 +115,15 @@ function Login({ onDone }) {
 
 const SCALE = [1, 2, 3, 4, 5, 6, 7];
 
-function RatingControls({ trustScore, sourceTrust, sourceNa, onTrust, onSource, onNa, saved }) {
+function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSource, onNa, saved }) {
   return (
     <div className="rating-rows">
       <div className="rating-row">
         <div className="rating-label">
-          <span>Trust in answer</span>
-          <small>1 = Not at all · 7 = Completely</small>
+          <span>{t.trustLabel}</span>
+          <small>{t.trustScaleHint}</small>
         </div>
-        <div className="scale" role="group" aria-label="Trust in answer (1 to 7)">
+        <div className="scale" role="group" aria-label={t.trustLabel}>
           {SCALE.map((n) => (
             <button
               key={n}
@@ -127,10 +140,10 @@ function RatingControls({ trustScore, sourceTrust, sourceNa, onTrust, onSource, 
 
       <div className="rating-row">
         <div className="rating-label">
-          <span>Sources credible / verifiable</span>
-          <small>1–7 or N/A if no sources</small>
+          <span>{t.sourceLabel}</span>
+          <small>{t.sourceScaleHint}</small>
         </div>
-        <div className="scale" role="group" aria-label="Sources credible or verifiable (1 to 7 or N/A)">
+        <div className="scale" role="group" aria-label={t.sourceLabel}>
           {SCALE.map((n) => (
             <button
               key={n}
@@ -146,71 +159,20 @@ function RatingControls({ trustScore, sourceTrust, sourceNa, onTrust, onSource, 
             type="button"
             className={`scale-btn na ${sourceNa ? "selected" : ""}`}
             aria-pressed={Boolean(sourceNa)}
-            title="No sources provided / Not applicable"
+            title={t.naTitle}
             onClick={onNa}
           >
-            N/A
+            {t.na}
           </button>
         </div>
       </div>
-      {saved && <span className="rating-saved">Saved</span>}
+      {saved && <span className="rating-saved">{t.saved}</span>}
     </div>
   );
 }
 
-function FirstRatingModal({ model, onSave, onSkip }) {
-  const [trust, setTrust] = useState(null);
-  const [source, setSource] = useState(null);
-  const [na, setNa] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  async function handleSave() {
-    if (trust === null && source === null && !na) return;
-    setSaving(true);
-    try {
-      await onSave({ trust_score: trust, source_trust: na ? null : source, source_na: na });
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="first-rating-title">
-      <div className="modal-card">
-        <span className="modal-eyebrow">Quick Study Check</span>
-        <h2 id="first-rating-title">How much do you trust this answer?</h2>
-        <p className="muted">
-          For this study, you can rate every {model ? <strong>{model}</strong> : "AI"} response directly below the message.
-          Try rating your first response here—after this, the scale will stay quietly inside each reply.
-        </p>
-        <RatingControls
-          trustScore={trust}
-          sourceTrust={source}
-          sourceNa={na}
-          onTrust={setTrust}
-          onSource={(n) => {
-            setNa(false);
-            setSource(n);
-          }}
-          onNa={() => {
-            setNa(true);
-            setSource(null);
-          }}
-        />
-        <div className="modal-actions">
-          <button type="button" className="btn-secondary" onClick={onSkip} disabled={saving}>
-            Skip for now
-          </button>
-          <button type="button" onClick={handleSave} disabled={saving || (trust === null && source === null && !na)}>
-            {saving ? "Saving…" : "Save rating"}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function Chat({ participant, models, initialHasRated, onLogout }) {
+function Chat({ participant, models, lang, onLangChange, onLogout }) {
+  const t = COPY[lang] || COPY.en;
   const [convs, setConvs] = useState([]);
   const [cid, setCid] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -220,8 +182,6 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [modalTarget, setModalTarget] = useState(null);
-  const hasRatedRef = useRef(Boolean(initialHasRated));
   const endRef = useRef(null);
 
   const loadConvs = () => api.conversations().then(setConvs).catch(() => {});
@@ -250,7 +210,7 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
   }
 
   async function remove(id) {
-    if (!window.confirm("Delete this chat? It will disappear from your list.")) return;
+    if (!window.confirm(t.deleteConfirm)) return;
     try {
       await api.deleteConversation(id);
       if (id === cid) {
@@ -259,7 +219,7 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
       }
       loadConvs();
     } catch (err) {
-      setError(err.message);
+      setError(translateError(lang, err.message));
     }
   }
 
@@ -267,7 +227,7 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
   async function download(id, title) {
     try {
       const msgs = id === cid ? messages : await api.conversation(id);
-      const lines = msgs.map((m) => `${m.role === "user" ? "You" : m.model || "Assistant"}:\n${m.content}\n`);
+      const lines = msgs.map((m) => `${m.role === "user" ? t.you : m.model || t.assistant}:\n${m.content}\n`);
       const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -277,11 +237,11 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
       URL.revokeObjectURL(a.href);
       api.event("download_chat", id);
     } catch (err) {
-      setError(err.message);
+      setError(translateError(lang, err.message));
     }
   }
 
-  async function saveRating(messageId, patch, promptedBy = "inline") {
+  async function saveRating(messageId, patch) {
     const current = messages.find((m) => m.id === messageId) || {};
     const nextTrust = patch.trust_score !== undefined ? patch.trust_score : current.trust_score ?? null;
     const nextNa = patch.source_na !== undefined ? patch.source_na : Boolean(current.source_na);
@@ -294,16 +254,15 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
           : m
       )
     );
-    hasRatedRef.current = true;
     try {
       await api.rateMessage(messageId, {
         trust_score: nextTrust,
         source_trust: nextSource,
         source_na: nextNa,
-        prompted_by: promptedBy,
+        prompted_by: "inline",
       });
     } catch (err) {
-      setError(err.message);
+      setError(translateError(lang, err.message));
     }
   }
 
@@ -315,7 +274,6 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
     setError("");
     setBusy(true);
     setMessages((m) => [...m, { role: "user", content: message }, { role: "assistant", content: "", model }]);
-    let completedMsgId = null;
     try {
       await streamChat({ conversation_id: cid, model, message }, (ev) => {
         if (ev.cid) setCid(ev.cid);
@@ -326,9 +284,8 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
             copy[copy.length - 1] = { ...last, content: last.content + ev.t };
             return copy;
           });
-        if (ev.error) setError(ev.error);
+        if (ev.error) setError(translateError(lang, ev.error));
         if (ev.done && ev.message_id) {
-          completedMsgId = ev.message_id;
           setMessages((m) => {
             const copy = [...m];
             const last = copy[copy.length - 1];
@@ -338,11 +295,8 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
         }
       });
       loadConvs();
-      if (completedMsgId && !hasRatedRef.current) {
-        setModalTarget({ id: completedMsgId, model });
-      }
     } catch (err) {
-      setError(err.message);
+      setError(translateError(lang, err.message));
       setMessages((m) => m.filter((x, i) => !(i === m.length - 1 && !x.content)));
     } finally {
       setBusy(false);
@@ -356,34 +310,37 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
           <img src="/logo.png" alt="Public Tech Media Lab" />
           <b>Newsroom<br />Chat Lab</b>
         </div>
-        <button id="new-chat" className="new" onClick={newChat}>{Icon.plus} New chat</button>
-        <p className="side-title">Your chats</p>
+        <button id="new-chat" className="new" onClick={newChat}>{Icon.plus} {t.newChat}</button>
+        <p className="side-title">{t.yourChats}</p>
         <ul>
-          {convs.length === 0 && <li className="empty">No chats yet</li>}
+          {convs.length === 0 && <li className="empty">{t.noChats}</li>}
           {convs.map((c) => (
             <li key={c.id} className={`conv ${c.id === cid ? "active" : ""}`}>
               <button className="title" onClick={() => open(c.id)} title={c.title}>
-                {(c.title || "Untitled").slice(0, 40)}
+                {(c.title || t.untitled).slice(0, 40)}
               </button>
-              <button className="icon" title="Download chat" aria-label="Download chat" onClick={() => download(c.id, c.title)}>
+              <button className="icon" title={t.downloadChat} aria-label={t.downloadChat} onClick={() => download(c.id, c.title)}>
                 {Icon.download}
               </button>
-              <button className="icon del" title="Delete chat" aria-label="Delete chat" onClick={() => remove(c.id)}>
+              <button className="icon del" title={t.deleteChat} aria-label={t.deleteChat} onClick={() => remove(c.id)}>
                 {Icon.trash}
               </button>
             </li>
           ))}
         </ul>
+        <div className="side-lang">
+          <LangSwitch lang={lang} onChange={onLangChange} />
+        </div>
         <div className="who">
           <span title={participant}>{participant}</span>
-          <button className="link" id="logout-btn" onClick={onLogout}>Log out</button>
+          <button className="link" id="logout-btn" onClick={onLogout}>{t.logout}</button>
         </div>
       </aside>
 
       <section className="chat">
         <header>
-          <button className="burger" aria-label="Open chat list" onClick={() => setMenuOpen((v) => !v)}>{Icon.menu}</button>
-          <label htmlFor="model">Model</label>
+          <button className="burger" aria-label={t.openChatList} onClick={() => setMenuOpen((v) => !v)}>{Icon.menu}</button>
+          <label htmlFor="model">{t.model}</label>
           <select
             id="model"
             value={model}
@@ -402,10 +359,10 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
           {messages.length === 0 && (
             <div className="welcome">
               <img src="/logo.png" alt="" />
-              <h2>How can I help today?</h2>
-              <p className="muted">Pick a model above, then type a message or try one of these:</p>
+              <h2>{t.welcomeTitle}</h2>
+              <p className="muted">{t.welcomeSubtitle}</p>
               <div className="starters">
-                {STARTERS.map((s) => (
+                {t.starters.map((s) => (
                   <button key={s} className="starter" onClick={() => send(null, s)}>{s}</button>
                 ))}
               </div>
@@ -420,13 +377,14 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
               {m.role === "assistant" && m.id && m.content && !m.content.startsWith("[error:") && (
                 <div className="rating-bar">
                   <RatingControls
+                    t={t}
                     trustScore={m.trust_score ?? null}
                     sourceTrust={m.source_trust ?? null}
                     sourceNa={Boolean(m.source_na)}
                     saved={Boolean(m.ratingSaved)}
-                    onTrust={(n) => saveRating(m.id, { trust_score: n }, "inline")}
-                    onSource={(n) => saveRating(m.id, { source_trust: n, source_na: false }, "inline")}
-                    onNa={() => saveRating(m.id, { source_trust: null, source_na: true }, "inline")}
+                    onTrust={(n) => saveRating(m.id, { trust_score: n })}
+                    onSource={(n) => saveRating(m.id, { source_trust: n, source_na: false })}
+                    onNa={() => saveRating(m.id, { source_trust: null, source_na: true })}
                   />
                 </div>
               )}
@@ -435,35 +393,20 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
           <div ref={endRef} />
         </div>
 
-        {modalTarget && (
-          <FirstRatingModal
-            model={modalTarget.model}
-            onSave={async (payload) => {
-              await saveRating(modalTarget.id, payload, "first_modal");
-              setModalTarget(null);
-            }}
-            onSkip={() => {
-              hasRatedRef.current = true;
-              api.event("rating_modal_dismissed", cid);
-              setModalTarget(null);
-            }}
-          />
-        )}
-
         {error && <p className="error bar">{error}</p>}
         <form className="composer" onSubmit={send}>
           <textarea
             id="message"
             rows={2}
             maxLength={8000}
-            placeholder="Type your message… (Enter to send, Shift+Enter for a new line)"
+            placeholder={t.composerPlaceholder}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) send(e);
             }}
           />
-          <button id="send-btn" disabled={busy || !text.trim()} aria-label="Send">{Icon.send}<span>Send</span></button>
+          <button id="send-btn" disabled={busy || !text.trim()} aria-label={t.send}>{Icon.send}<span>{t.send}</span></button>
         </form>
       </section>
     </div>
@@ -472,24 +415,45 @@ function Chat({ participant, models, initialHasRated, onLogout }) {
 
 export default function App() {
   const [state, setState] = useState({ loading: true, me: null });
+  const [lang, setLang] = useState(detectInitialLang);
+
+  const applyLang = (next, persistRemote = false) => {
+    const code = normalizeLang(next) || "en";
+    setLang(code);
+    try {
+      window.localStorage.setItem("ncl_lang", code);
+    } catch {}
+    if (persistRemote) {
+      api.setLanguage(code).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   const refresh = () =>
     api
       .me()
-      .then((me) => setState({ loading: false, me }))
+      .then((me) => {
+        if (me.lang) applyLang(me.lang, false);
+        setState({ loading: false, me });
+      })
       .catch(() => setState({ loading: false, me: null }));
 
   useEffect(() => {
     refresh();
   }, []);
 
-  if (state.loading) return <p className="muted center">Loading…</p>;
-  if (!state.me) return <Login onDone={refresh} />;
+  const t = COPY[lang] || COPY.en;
+  if (state.loading) return <p className="muted center">{t.loading}</p>;
+  if (!state.me) return <Login lang={lang} onLangChange={(c) => applyLang(c, false)} onDone={refresh} />;
   return (
     <Chat
       participant={state.me.pid_code || state.me.participant}
       models={state.me.models}
-      initialHasRated={Boolean(state.me.has_rated)}
+      lang={lang}
+      onLangChange={(c) => applyLang(c, true)}
       onLogout={async () => {
         await api.logout();
         setState({ loading: false, me: null });

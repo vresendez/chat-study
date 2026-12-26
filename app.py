@@ -154,16 +154,33 @@ def me(request: Request) -> str:
     return pid
 
 
-def _sync_participant_row(c, pid: str, now: float):
+SUPPORTED_LANGS = {"en", "nl", "es"}
+
+
+def _normalize_lang(val: str | None) -> str | None:
+    if not val:
+        return None
+    code = val.strip().lower().split("-")[0].split("_")[0]
+    return code if code in SUPPORTED_LANGS else None
+
+
+def _sync_participant_row(c, pid: str, now: float, lang: str | None = None):
     """Keep the participants table in sync so messages.participant FK and study timestamps stay valid."""
+    norm = _normalize_lang(lang)
     c.execute(
-        "INSERT OR IGNORE INTO participants(id, created_at, consented_at, last_login) VALUES (?,?,?,?)",
-        (pid, now, now, now),
+        "INSERT OR IGNORE INTO participants(id, created_at, consented_at, last_login, lang) VALUES (?,?,?,?,?)",
+        (pid, now, now, now, norm or "en"),
     )
-    c.execute(
-        "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=? WHERE id=?",
-        (now, now, pid),
-    )
+    if norm:
+        c.execute(
+            "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=?, lang=? WHERE id=?",
+            (now, now, norm, pid),
+        )
+    else:
+        c.execute(
+            "UPDATE participants SET consented_at=COALESCE(consented_at, ?), last_login=? WHERE id=?",
+            (now, now, pid),
+        )
 
 
 def log_event(pid: str | None, type_: str, cid: str | None = None, detail: str | None = None):
@@ -197,16 +214,19 @@ def _extract_ls_rows(data) -> list[dict]:
     return rows
 
 
-def verify_limesurvey_response(rid: int, pid: str, email: str) -> bool:
-    """Verify server-to-server that LimeSurvey response #rid submitted this exact PID and email."""
+def verify_limesurvey_response(rid: int, pid: str, email: str) -> tuple[bool, str | None]:
+    """Verify server-to-server that LimeSurvey response #rid submitted this exact PID and email.
+
+    Returns (is_valid, normalized_startlanguage).
+    """
     if not (LS_RPC_URL and LS_USER and LS_PASSWORD and LS_SURVEY_ID):
         print("[limesurvey config error] LS_RPC_URL, LS_USER, LS_PASSWORD, or LS_SURVEY_ID not set", flush=True)
-        return False
+        return False, None
     try:
         key = _ls_rpc("get_session_key", [LS_USER, LS_PASSWORD])
         if not isinstance(key, str):
             print(f"[limesurvey auth error] get_session_key returned: {key}", flush=True)
-            return False
+            return False, None
         try:
             raw_b64 = _ls_rpc(
                 "export_responses",
@@ -216,7 +236,7 @@ def verify_limesurvey_response(rid: int, pid: str, email: str) -> bool:
             _ls_rpc("release_session_key", [key])
         if not isinstance(raw_b64, str):
             print(f"[limesurvey export] rid={rid} not found or not complete: {raw_b64}", flush=True)
-            return False
+            return False, None
         data = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
         for row in _extract_ls_rows(data):
             if str(row.get("id", "")) != str(rid):
@@ -227,14 +247,17 @@ def verify_limesurvey_response(rid: int, pid: str, email: str) -> bool:
                     f"got keys={list(row.keys())}",
                     flush=True,
                 )
-                return False
+                return False, None
             ls_pid = str(row.get(LS_PID_FIELD) or "").strip()
             ls_email = str(row.get(LS_EMAIL_FIELD) or "").strip()
-            return hmac.compare_digest(ls_pid, pid) and hmac.compare_digest(ls_email.lower(), email.lower())
-        return False
+            matched = hmac.compare_digest(ls_pid, pid) and hmac.compare_digest(ls_email.lower(), email.lower())
+            if matched:
+                return True, _normalize_lang(row.get("startlanguage"))
+            return False, None
+        return False, None
     except Exception as e:
         print(f"[limesurvey error] {type(e).__name__}: {e}", flush=True)
-        return False
+        return False, None
 
 
 def _strip_tags(val: str | None) -> str:
@@ -249,6 +272,7 @@ def activate(
     email: str | None = None,
     rid: str | None = None,
     sig: str | None = None,
+    lang: str | None = None,
 ):
     ip = request.client.host if request.client else "?"
     now = time.time()
@@ -257,6 +281,8 @@ def activate(
     email = _strip_tags(email)
     rid = _strip_tags(rid)
     sig = _strip_tags(sig)
+    requested_lang = _normalize_lang(_strip_tags(lang))
+    detected_lang = None
     if not pid or not email or (not rid and not sig):
         raise HTTPException(400, "Missing required parameters: pid, email, and rid (or sig).")
     if len(pid) > MAX_PID_LEN or len(email) > MAX_EMAIL_LEN:
@@ -269,7 +295,8 @@ def activate(
             rid_int = int(rid)
         except ValueError:
             raise HTTPException(400, "Invalid response id.")
-        if rid_int <= 0 or not verify_limesurvey_response(rid_int, pid, email):
+        ok, detected_lang = verify_limesurvey_response(rid_int, pid, email) if rid_int > 0 else (False, None)
+        if not ok:
             FAILS[ip].append(now)
             GLOBAL_FAILS.append(now)
             raise HTTPException(403, "Invalid or tampered access link.")
@@ -283,6 +310,7 @@ def activate(
             GLOBAL_FAILS.append(now)
             raise HTTPException(403, "Invalid or tampered access link.")
 
+    chosen_lang = requested_lang or detected_lang or "en"
     with closing(db()) as c, c:
         try:
             c.execute(
@@ -300,11 +328,11 @@ def activate(
         ).fetchone()
         if not row or not row["is_active"]:
             raise HTTPException(403, "Invalid or tampered access link.")
-        _sync_participant_row(c, row["pid_code"], now)
+        _sync_participant_row(c, row["pid_code"], now, lang=chosen_lang)
 
     request.session.clear()
     request.session["pid"] = row["pid_code"]
-    log_event(row["pid_code"], "activate")
+    log_event(row["pid_code"], "activate", detail=f"lang={chosen_lang}")
     return RedirectResponse(url="/", status_code=303)
 
 
@@ -368,9 +396,25 @@ def event(b: Event, pid: str = Depends(me)):
     return {"ok": True}
 
 
+class LanguageUpdate(BaseModel):
+    lang: str
+
+
+@app.post("/api/language")
+def set_language(b: LanguageUpdate, pid: str = Depends(me)):
+    lang = _normalize_lang(b.lang)
+    if not lang:
+        raise HTTPException(400, "Unsupported language")
+    with closing(db()) as c, c:
+        c.execute("UPDATE participants SET lang=? WHERE id=?", (lang, pid))
+    log_event(pid, "language_change", detail=lang)
+    return {"ok": True, "lang": lang}
+
+
 @app.get("/api/me")
 def whoami(pid: str = Depends(me)):
     with closing(db()) as c:
+        prow = c.execute("SELECT lang FROM participants WHERE id=?", (pid,)).fetchone()
         rated = c.execute("SELECT 1 FROM message_ratings WHERE participant=? LIMIT 1", (pid,)).fetchone()
         dismissed = (
             rated
@@ -378,7 +422,14 @@ def whoami(pid: str = Depends(me)):
                 "SELECT 1 FROM events WHERE participant=? AND type='rating_modal_dismissed' LIMIT 1", (pid,)
             ).fetchone()
         )
-    return {"participant": pid, "pid_code": pid, "models": MODELS, "has_rated": bool(dismissed)}
+    lang = _normalize_lang(prow["lang"]) if prow and prow["lang"] else "en"
+    return {
+        "participant": pid,
+        "pid_code": pid,
+        "models": MODELS,
+        "has_rated": bool(dismissed),
+        "lang": lang,
+    }
 
 
 @app.get("/api/conversations")
@@ -617,7 +668,7 @@ def import_participants(b: ParticipantBatch, request: Request, x_admin_token: st
 @app.get("/admin/participants.csv")
 def export_participants(request: Request, x_admin_token: str | None = Header(None)):
     check_admin(x_admin_token, request)
-    cols = ["id", "created_at", "consented_at", "last_login"]
+    cols = ["id", "lang", "created_at", "consented_at", "last_login"]
     with closing(db()) as c:
         rows = c.execute(f"SELECT {', '.join(cols)} FROM participants ORDER BY created_at").fetchall()
     buf = io.StringIO()
