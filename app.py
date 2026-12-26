@@ -1,3 +1,4 @@
+import base64
 import csv
 import hashlib
 import hmac
@@ -6,6 +7,7 @@ import json
 import os
 import secrets
 import time
+import urllib.request
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager, closing
@@ -26,6 +28,12 @@ DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "100"))  # user messages per particip
 ADMIN_TOKEN = os.environ["ADMIN_TOKEN"]
 SESSION_SECRET = os.getenv("SESSION_SECRET") or os.environ["SECRET_KEY"]
 SURVEY_SECRET = os.getenv("SURVEY_SECRET", "")
+LS_RPC_URL = os.getenv("LS_RPC_URL", "")
+LS_USER = os.getenv("LS_USER", "")
+LS_PASSWORD = os.getenv("LS_PASSWORD", "")
+LS_SURVEY_ID = os.getenv("LS_SURVEY_ID", "")
+LS_PID_FIELD = os.getenv("LS_PID_FIELD", "PID")
+LS_EMAIL_FIELD = os.getenv("LS_EMAIL_FIELD", "Q849318")
 HTTPS_ONLY = os.getenv("HTTPS_ONLY", "1") == "1"
 MODELS = json.load(open("models.json"))
 
@@ -166,29 +174,106 @@ def log_event(pid: str | None, type_: str, cid: str | None = None, detail: str |
         )
 
 
+def _ls_rpc(method: str, params: list):
+    req = urllib.request.Request(
+        LS_RPC_URL,
+        data=json.dumps({"method": method, "params": params, "id": 1}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r).get("result")
+
+
+def _extract_ls_rows(data) -> list[dict]:
+    rows = []
+    for item in (data.get("responses", []) if isinstance(data, dict) else []):
+        if isinstance(item, dict):
+            # LimeSurvey 3/4 wraps each row as {"12": {...}}; LimeSurvey 5/6 returns flat {...}
+            if len(item) == 1 and isinstance(next(iter(item.values())), dict):
+                rows.append(next(iter(item.values())))
+            else:
+                rows.append(item)
+    return rows
+
+
+def verify_limesurvey_response(rid: int, pid: str, email: str) -> bool:
+    """Verify server-to-server that LimeSurvey response #rid submitted this exact PID and email."""
+    if not (LS_RPC_URL and LS_USER and LS_PASSWORD and LS_SURVEY_ID):
+        print("[limesurvey config error] LS_RPC_URL, LS_USER, LS_PASSWORD, or LS_SURVEY_ID not set", flush=True)
+        return False
+    try:
+        key = _ls_rpc("get_session_key", [LS_USER, LS_PASSWORD])
+        if not isinstance(key, str):
+            print(f"[limesurvey auth error] get_session_key returned: {key}", flush=True)
+            return False
+        try:
+            raw_b64 = _ls_rpc(
+                "export_responses",
+                [key, int(LS_SURVEY_ID), "json", None, "complete", "code", "short", rid, rid],
+            )
+        finally:
+            _ls_rpc("release_session_key", [key])
+        if not isinstance(raw_b64, str):
+            print(f"[limesurvey export] rid={rid} not found or not complete: {raw_b64}", flush=True)
+            return False
+        data = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+        for row in _extract_ls_rows(data):
+            if str(row.get("id", "")) != str(rid):
+                continue
+            if LS_PID_FIELD not in row or LS_EMAIL_FIELD not in row:
+                print(
+                    f"[limesurvey field mismatch] expected ({LS_PID_FIELD}, {LS_EMAIL_FIELD}), "
+                    f"got keys={list(row.keys())}",
+                    flush=True,
+                )
+                return False
+            ls_pid = str(row.get(LS_PID_FIELD) or "").strip()
+            ls_email = str(row.get(LS_EMAIL_FIELD) or "").strip()
+            return hmac.compare_digest(ls_pid, pid) and hmac.compare_digest(ls_email.lower(), email.lower())
+        return False
+    except Exception as e:
+        print(f"[limesurvey error] {type(e).__name__}: {e}", flush=True)
+        return False
+
+
 @app.get("/api/activate")
 def activate(
     request: Request,
     pid: str | None = None,
     email: str | None = None,
+    rid: str | None = None,
     sig: str | None = None,
 ):
     ip = request.client.host if request.client else "?"
     now = time.time()
     _check_throttle(ip, now)
-    if not pid or not email or not sig:
-        raise HTTPException(400, "Missing required parameters: pid, email, and sig.")
+    if not pid or not email or (not rid and not sig):
+        raise HTTPException(400, "Missing required parameters: pid, email, and rid (or sig).")
     if len(pid) > MAX_PID_LEN or len(email) > MAX_EMAIL_LEN:
         raise HTTPException(400, "Invalid parameter length.")
-    if not SURVEY_SECRET:
-        print("[config error] SURVEY_SECRET is not set", flush=True)
-        raise HTTPException(503, "Activation is not configured.")
 
-    expected = hashlib.sha1(f"{pid}{email}{SURVEY_SECRET}".encode("utf-8")).hexdigest().lower()
-    if not hmac.compare_digest(sig.lower(), expected):
-        FAILS[ip].append(now)
-        GLOBAL_FAILS.append(now)
-        raise HTTPException(403, "Invalid or tampered access link.")
+    if rid:
+        if not (LS_RPC_URL and LS_USER and LS_PASSWORD and LS_SURVEY_ID):
+            raise HTTPException(503, "LimeSurvey verification is not configured.")
+        try:
+            rid_int = int(rid)
+        except ValueError:
+            raise HTTPException(400, "Invalid response id.")
+        if rid_int <= 0 or not verify_limesurvey_response(rid_int, pid.strip(), email.strip()):
+            FAILS[ip].append(now)
+            GLOBAL_FAILS.append(now)
+            raise HTTPException(403, "Invalid or tampered access link.")
+        pid = pid.strip()
+        email = email.strip()
+    else:
+        if not SURVEY_SECRET:
+            print("[config error] SURVEY_SECRET is not set", flush=True)
+            raise HTTPException(503, "Activation is not configured.")
+        expected = hashlib.sha1(f"{pid}{email}{SURVEY_SECRET}".encode("utf-8")).hexdigest().lower()
+        if not hmac.compare_digest(sig.lower(), expected):
+            FAILS[ip].append(now)
+            GLOBAL_FAILS.append(now)
+            raise HTTPException(403, "Invalid or tampered access link.")
 
     with closing(db()) as c, c:
         try:
