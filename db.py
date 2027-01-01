@@ -96,6 +96,17 @@ def init_db():
     with closing(db()) as c, c:
         c.executescript(open(schema).read())
         if not is_pg:
-            cols = {r["name"] for r in c.execute("PRAGMA table_info(participants)").fetchall()}
-            if "lang" not in cols:
+            p_cols = {r["name"] for r in c.execute("PRAGMA table_info(participants)").fetchall()}
+            if "lang" not in p_cols:
                 c.execute("ALTER TABLE participants ADD COLUMN lang TEXT DEFAULT 'en'")
+            m_cols = {r["name"] for r in c.execute("PRAGMA table_info(messages)").fetchall()}
+            if "char_count" not in m_cols:
+                c.execute("ALTER TABLE messages ADD COLUMN char_count INTEGER")
+            c.execute("UPDATE messages SET char_count = LENGTH(content) WHERE char_count IS NULL")
+            r_cols = {r["name"] for r in c.execute("PRAGMA table_info(message_ratings)").fetchall()}
+            if "model_trust" not in r_cols:
+                c.execute("ALTER TABLE message_ratings ADD COLUMN model_trust INTEGER CHECK (model_trust BETWEEN 1 AND 7)")
+            if "comment" not in r_cols:
+                c.execute("ALTER TABLE message_ratings ADD COLUMN comment TEXT")
+            if "trust_rating_edits" not in r_cols:
+                c.execute("ALTER TABLE message_ratings ADD COLUMN trust_rating_edits INTEGER NOT NULL DEFAULT 0")

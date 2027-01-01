@@ -36,6 +36,9 @@ LS_SURVEY_ID = os.getenv("LS_SURVEY_ID", "")
 LS_PID_FIELD = os.getenv("LS_PID_FIELD", "PID")
 LS_EMAIL_FIELD = os.getenv("LS_EMAIL_FIELD", "Q849318")
 HTTPS_ONLY = os.getenv("HTTPS_ONLY", "1") == "1"
+MODEL_TEMPERATURE = float(os.environ["MODEL_TEMPERATURE"]) if os.getenv("MODEL_TEMPERATURE") else None
+SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", "").strip()
+SYSTEM_PROMPT_VERSION = os.getenv("SYSTEM_PROMPT_VERSION", "none-v1")
 MODELS = json.load(open("models.json"))
 
 poe = OpenAI(api_key=os.environ["POE_API_KEY"], base_url="https://api.poe.com/v1")
@@ -332,6 +335,7 @@ def activate(
 
     request.session.clear()
     request.session["pid"] = row["pid_code"]
+    request.session["sid"] = uuid.uuid4().hex
     log_event(row["pid_code"], "activate", detail=f"lang={chosen_lang}")
     return RedirectResponse(url="/", status_code=303)
 
@@ -364,8 +368,9 @@ def login(b: Login, request: Request):
         _sync_participant_row(c, row["pid_code"], now)
     request.session.clear()  # fresh session on login
     request.session["pid"] = row["pid_code"]
+    request.session["sid"] = uuid.uuid4().hex
     log_event(row["pid_code"], "login")
-    return {"ok": True, "pid_code": row["pid_code"]}
+    return {"ok": True, "pid_code": row["pid_code"], "session_id": request.session["sid"]}
 
 
 @app.post("/api/logout")
@@ -377,7 +382,19 @@ def logout(request: Request):
     return {"ok": True}
 
 
-EVENT_TYPES = {"new_chat", "open_chat", "model_change", "download_chat", "page_view", "rating_modal_dismissed"}
+EVENT_TYPES = {
+    "new_chat",
+    "open_chat",
+    "model_change",
+    "download_chat",
+    "page_view",
+    "rating_modal_dismissed",
+    "click",
+    "starter_click",
+    "toggle_menu",
+}
+MAX_PROMPT_CHARS = 1000
+MAX_COMMENT_CHARS = 1000
 
 
 class Event(BaseModel):
@@ -411,8 +428,17 @@ def set_language(b: LanguageUpdate, pid: str = Depends(me)):
     return {"ok": True, "lang": lang}
 
 
+def _session_id(request: Request) -> str:
+    sid = request.session.get("sid")
+    if not sid:
+        sid = uuid.uuid4().hex
+        request.session["sid"] = sid
+    return sid
+
+
 @app.get("/api/me")
-def whoami(pid: str = Depends(me)):
+def whoami(request: Request, pid: str = Depends(me)):
+    sid = _session_id(request)
     with closing(db()) as c:
         prow = c.execute("SELECT lang FROM participants WHERE id=?", (pid,)).fetchone()
         rated = c.execute("SELECT 1 FROM message_ratings WHERE participant=? LIMIT 1", (pid,)).fetchone()
@@ -426,6 +452,7 @@ def whoami(pid: str = Depends(me)):
     return {
         "participant": pid,
         "pid_code": pid,
+        "session_id": sid,
         "models": MODELS,
         "has_rated": bool(dismissed),
         "lang": lang,
@@ -454,9 +481,11 @@ def conversations(pid: str = Depends(me)):
 def conversation(cid: str, pid: str = Depends(me)):
     with closing(db()) as c:
         rows = c.execute(
-            """SELECT m.id, m.role, m.content, m.model,
-                      r.trust_score, r.source_trust, r.source_na
+            """SELECT m.id, m.role, m.content, m.model, m.char_count,
+                      t.id AS turn_id, t.turn_index, t.copied_response, t.clicked_regenerate, t.clicked_link_or_source,
+                      r.model_trust, r.trust_score, r.source_trust, r.source_na, r.comment
                  FROM messages m
+                 LEFT JOIN turns t ON t.assistant_message_id = m.id
                  LEFT JOIN message_ratings r ON r.message_id = m.id
                 WHERE m.participant=? AND m.conversation_id=?
                 ORDER BY m.id""",
@@ -481,32 +510,71 @@ class Chat(BaseModel):
     conversation_id: str | None = None
     model: str
     message: str
+    is_regenerate: bool = False
+    regenerate_turn_id: int | None = None
+    prev_turn_id: int | None = None
+    prev_first_keystroke_at: float | None = None
+    prev_tab_active_ms: int | None = None
 
 
 def sse(obj) -> str:
     return f"data: {json.dumps(obj)}\n\n"
 
 
+def _word_count(text: str) -> int:
+    return len(text.split()) if text else 0
+
+
 @app.post("/api/chat")
-def chat(b: Chat, pid: str = Depends(me)):
+def chat(b: Chat, request: Request, pid: str = Depends(me)):
     if b.model not in MODELS:
         raise HTTPException(400, "Unknown model")
     msg = b.message.strip()
-    if not msg or len(msg) > 8000:
-        raise HTTPException(400, "Message must be between 1 and 8000 characters")
+    if not msg or len(msg) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, f"Message must be between 1 and {MAX_PROMPT_CHARS} characters")
     cid = b.conversation_id or uuid.uuid4().hex
     if len(cid) > MAX_CID_LEN:
         raise HTTPException(400, "Invalid conversation id")
+
+    sid = _session_id(request)
+    prompt_submitted_at = time.time()
+    prompt_chars = len(msg)
+    prompt_words = _word_count(msg)
 
     with closing(db()) as c, c:
         if not owns_or_new(c, pid, cid):
             raise HTTPException(403, "Not your conversation")
         used = c.execute(
             "SELECT COUNT(*) FROM messages WHERE participant=? AND role='user' AND ts>?",
-            (pid, time.time() - 86400),
+            (pid, prompt_submitted_at - 86400),
         ).fetchone()[0]
         if used >= DAILY_LIMIT:
             raise HTTPException(429, "Daily message limit reached. Please come back tomorrow.")
+
+        # Close out timing & regenerate flags on the previous turn in this conversation
+        prev_tid = b.prev_turn_id
+        if prev_tid is None:
+            last_t = c.execute(
+                "SELECT id FROM turns WHERE participant_id=? AND conversation_id=? ORDER BY id DESC LIMIT 1",
+                (pid, cid),
+            ).fetchone()
+            prev_tid = last_t[0] if last_t else None
+        if prev_tid is not None:
+            add_ms = max(0, min(int(b.prev_tab_active_ms or 0), 3_600_000))
+            c.execute(
+                """UPDATE turns
+                      SET next_prompt_submitted_at = COALESCE(next_prompt_submitted_at, ?),
+                          first_keystroke_at = COALESCE(first_keystroke_at, ?),
+                          tab_active_ms = tab_active_ms + ?
+                    WHERE id=? AND participant_id=?""",
+                (prompt_submitted_at, b.prev_first_keystroke_at, add_ms, prev_tid, pid),
+            )
+        if b.is_regenerate and b.regenerate_turn_id is not None:
+            c.execute(
+                "UPDATE turns SET clicked_regenerate = TRUE WHERE id=? AND participant_id=?",
+                (b.regenerate_turn_id, pid),
+            )
+
         history = [
             dict(r)
             for r in c.execute(
@@ -514,10 +582,66 @@ def chat(b: Chat, pid: str = Depends(me)):
                 (pid, cid),
             )
         ]
-        c.execute(
-            "INSERT INTO messages(participant, conversation_id, model, role, content, ts) VALUES (?,?,?,?,?,?)",
-            (pid, cid, b.model, "user", msg, time.time()),
+        user_row = c.execute(
+            "INSERT INTO messages(participant, conversation_id, model, role, content, char_count, ts) "
+            "VALUES (?,?,?,?,?,?,?) RETURNING id",
+            (pid, cid, b.model, "user", msg, prompt_chars, prompt_submitted_at),
+        ).fetchone()
+        user_msg_id = user_row[0] if user_row else None
+
+        turn_index = (
+            c.execute(
+                "SELECT COALESCE(MAX(turn_index), 0) + 1 FROM turns WHERE participant_id=? AND conversation_id=?",
+                (pid, cid),
+            ).fetchone()[0]
         )
+        turn_row = c.execute(
+            """INSERT INTO turns
+                 (participant_id, session_id, conversation_id, turn_index, user_message_id, model_id,
+                  temperature, system_prompt_version, user_prompt_text, user_char_count, user_word_count,
+                  prompt_submitted_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+            (
+                pid,
+                sid,
+                cid,
+                turn_index,
+                user_msg_id,
+                b.model,
+                MODEL_TEMPERATURE,
+                SYSTEM_PROMPT_VERSION,
+                msg,
+                prompt_chars,
+                prompt_words,
+                prompt_submitted_at,
+            ),
+        ).fetchone()
+        turn_id = turn_row[0] if turn_row else None
+
+    if b.is_regenerate:
+        log_event(
+            pid,
+            "regenerate",
+            cid,
+            json.dumps({"from_turn_id": b.regenerate_turn_id, "new_turn_id": turn_id, "model": b.model}),
+        )
+    log_event(
+        pid,
+        "prompt_send",
+        cid,
+        json.dumps(
+            {
+                "model": b.model,
+                "char_count": prompt_chars,
+                "word_count": prompt_words,
+                "mid": user_msg_id,
+                "turn_id": turn_id,
+                "turn_index": turn_index,
+                "regenerate": b.is_regenerate,
+            }
+        ),
+    )
+
     # Only the newest turns that fit the budget go to the model (the DB keeps everything).
     budget = int(os.getenv("HISTORY_CHAR_LIMIT", "40000"))
     kept = []
@@ -531,13 +655,24 @@ def chat(b: Chat, pid: str = Depends(me)):
     kept.reverse()
     while kept and kept[0]["role"] != "user":
         kept.pop(0)  # start the context on a user turn
-    messages = kept + [{"role": "user", "content": msg}]
+    if b.is_regenerate and kept:
+        # Drop the rejected assistant reply (and duplicate trailing user prompt) so regenerate is fresh
+        if kept[-1]["role"] == "assistant":
+            kept.pop()
+        if kept and kept[-1]["role"] == "user" and kept[-1]["content"].strip() == msg:
+            kept.pop()
+    messages = ([{"role": "system", "content": SYSTEM_PROMPT}] if SYSTEM_PROMPT else []) + kept + [
+        {"role": "user", "content": msg}
+    ]
 
     def gen():
-        t0, parts, err, msg_id = time.time(), [], None, None
-        yield sse({"cid": cid})
+        t0, parts, err, msg_id, completed_at = prompt_submitted_at, [], None, None, None
+        yield sse({"cid": cid, "turn_id": turn_id, "turn_index": turn_index})
         try:
-            stream = poe.chat.completions.create(model=b.model, messages=messages, stream=True)
+            kwargs = {"model": b.model, "messages": messages, "stream": True}
+            if MODEL_TEMPERATURE is not None:
+                kwargs["temperature"] = MODEL_TEMPERATURE
+            stream = poe.chat.completions.create(**kwargs)
             for ch in stream:
                 d = ch.choices[0].delta.content if ch.choices else None
                 if d:
@@ -551,26 +686,135 @@ def chat(b: Chat, pid: str = Depends(me)):
         finally:
             # also runs when the browser disconnects mid-stream, so partial replies are kept
             text = "".join(parts)
+            resp_chars = len(text)
+            resp_words = _word_count(text)
+            completed_at = time.time()
+            latency_ms = int((completed_at - t0) * 1000)
             if text or err:
                 with closing(db()) as c, c:
                     row = c.execute(
-                        "INSERT INTO messages(participant, conversation_id, model, role, content, ts, latency_ms) "
-                        "VALUES (?,?,?,?,?,?,?) RETURNING id",
-                        (pid, cid, b.model, "assistant", text or f"[error: {err}]", time.time(), int((time.time() - t0) * 1000)),
+                        "INSERT INTO messages(participant, conversation_id, model, role, content, char_count, ts, latency_ms) "
+                        "VALUES (?,?,?,?,?,?,?,?) RETURNING id",
+                        (pid, cid, b.model, "assistant", text or f"[error: {err}]", resp_chars, completed_at, latency_ms),
                     ).fetchone()
                     if row and text:
                         msg_id = row[0]
-        yield sse({"done": True, "message_id": msg_id})
+                    if turn_id is not None:
+                        c.execute(
+                            """UPDATE turns
+                                  SET assistant_message_id = ?,
+                                      ai_response_text = ?,
+                                      ai_char_count = ?,
+                                      ai_word_count = ?,
+                                      latency_ms = ?,
+                                      response_complete_at = ?,
+                                      error = ?
+                                WHERE id = ?""",
+                            (
+                                msg_id,
+                                text or None,
+                                resp_chars,
+                                resp_words,
+                                latency_ms,
+                                completed_at,
+                                err,
+                                turn_id,
+                            ),
+                        )
+                log_event(
+                    pid,
+                    "llm_response",
+                    cid,
+                    json.dumps(
+                        {
+                            "model": b.model,
+                            "char_count": resp_chars,
+                            "word_count": resp_words,
+                            "latency_ms": latency_ms,
+                            "mid": msg_id,
+                            "turn_id": turn_id,
+                            "error": err,
+                        }
+                    ),
+                )
+        yield sse(
+            {
+                "done": True,
+                "message_id": msg_id,
+                "turn_id": turn_id,
+                "turn_index": turn_index,
+                "char_count": len("".join(parts)),
+                "word_count": _word_count("".join(parts)),
+                "response_complete_at": completed_at,
+            }
+        )
 
     return StreamingResponse(
         gen(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"}
     )
 
 
+@app.post("/api/turns/{turn_id}/telemetry")
+async def turn_telemetry(turn_id: int, request: Request, pid: str = Depends(me)):
+    """Record unobtrusive behavioral reliance & inspection-time signals for a turn (also supports sendBeacon)."""
+    try:
+        raw = await request.body()
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Invalid payload")
+
+    first_ks = data.get("first_keystroke_at")
+    if first_ks is not None:
+        try:
+            first_ks = float(first_ks)
+        except (TypeError, ValueError):
+            first_ks = None
+    try:
+        add_ms = max(0, min(int(data.get("add_tab_active_ms") or 0), 3_600_000))
+    except (TypeError, ValueError):
+        add_ms = 0
+    copied = bool(data.get("copied_response"))
+    regen = bool(data.get("clicked_regenerate"))
+    clicked_link = bool(data.get("clicked_link_or_source"))
+    link_url = str(data.get("link_url") or "")[:200] or None
+
+    with closing(db()) as c, c:
+        trow = c.execute(
+            "SELECT id, conversation_id FROM turns WHERE id=? AND participant_id=?",
+            (turn_id, pid),
+        ).fetchone()
+        if not trow:
+            raise HTTPException(404, "Turn not found")
+        c.execute(
+            """UPDATE turns
+                  SET first_keystroke_at = COALESCE(first_keystroke_at, ?),
+                      tab_active_ms = tab_active_ms + ?,
+                      copied_response = copied_response OR ?,
+                      clicked_regenerate = clicked_regenerate OR ?,
+                      clicked_link_or_source = clicked_link_or_source OR ?
+                WHERE id=? AND participant_id=?""",
+            (first_ks, add_ms, copied, regen, clicked_link, turn_id, pid),
+        )
+    if copied:
+        log_event(pid, "copy_response", trow["conversation_id"], json.dumps({"turn_id": turn_id}))
+    if clicked_link:
+        log_event(
+            pid,
+            "click_source_link",
+            trow["conversation_id"],
+            json.dumps({"turn_id": turn_id, "url": link_url})[:200],
+        )
+    return {"ok": True}
+
+
 class MessageRating(BaseModel):
+    model_trust: int | None = None
     trust_score: int | None = None
     source_trust: int | None = None
     source_na: bool = False
+    comment: str | None = None
     prompted_by: str = "inline"
 
 
@@ -578,13 +822,18 @@ class MessageRating(BaseModel):
 def rate_message(message_id: int, b: MessageRating, pid: str = Depends(me)):
     if b.prompted_by not in ("inline", "first_modal"):
         raise HTTPException(400, "Invalid prompted_by value")
+    if b.model_trust is not None and not (1 <= b.model_trust <= 7):
+        raise HTTPException(400, "model_trust must be between 1 and 7")
     if b.trust_score is not None and not (1 <= b.trust_score <= 7):
         raise HTTPException(400, "trust_score must be between 1 and 7")
     if b.source_trust is not None and not (1 <= b.source_trust <= 7):
         raise HTTPException(400, "source_trust must be between 1 and 7")
     source_trust = None if b.source_na else b.source_trust
-    if b.trust_score is None and source_trust is None and not b.source_na:
-        raise HTTPException(400, "Provide at least one rating")
+    clean_comment = b.comment.strip() if b.comment is not None else None
+    if clean_comment is not None and len(clean_comment) > MAX_COMMENT_CHARS:
+        raise HTTPException(400, f"Comment must be at most {MAX_COMMENT_CHARS} characters")
+    if b.model_trust is None and b.trust_score is None and source_trust is None and not b.source_na and clean_comment is None:
+        raise HTTPException(400, "Provide at least one rating or comment")
 
     now = time.time()
     with closing(db()) as c, c:
@@ -596,9 +845,12 @@ def rate_message(message_id: int, b: MessageRating, pid: str = Depends(me)):
             raise HTTPException(404, "Message not found")
 
         existing = c.execute(
-            "SELECT trust_score, source_trust, source_na FROM message_ratings WHERE message_id=?",
+            "SELECT model_trust, trust_score, source_trust, source_na, comment, trust_rating_edits FROM message_ratings WHERE message_id=?",
             (message_id,),
         ).fetchone()
+        final_model_trust = (
+            b.model_trust if b.model_trust is not None else (existing["model_trust"] if existing else None)
+        )
         final_trust = b.trust_score if b.trust_score is not None else (existing["trust_score"] if existing else None)
         if b.source_na:
             final_source, final_na = None, True
@@ -608,41 +860,73 @@ def rate_message(message_id: int, b: MessageRating, pid: str = Depends(me)):
             final_source, final_na = existing["source_trust"], bool(existing["source_na"])
         else:
             final_source, final_na = None, False
+        final_comment = (
+            (clean_comment or None) if b.comment is not None else (existing["comment"] if existing else None)
+        )
+        # Count edits whenever an already-rated dimension is changed to a different value
+        prev_edits = int(existing["trust_rating_edits"] or 0) if existing else 0
+        edited = False
+        if existing:
+            if existing["model_trust"] is not None and final_model_trust != existing["model_trust"]:
+                edited = True
+            if existing["trust_score"] is not None and final_trust != existing["trust_score"]:
+                edited = True
+            if (existing["source_trust"] is not None or bool(existing["source_na"])) and (
+                final_source != existing["source_trust"] or final_na != bool(existing["source_na"])
+            ):
+                edited = True
+        next_edits = prev_edits + (1 if edited else 0)
 
         c.execute(
             """INSERT INTO message_ratings
-                 (message_id, participant, conversation_id, model, trust_score, source_trust, source_na, prompted_by, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
+                 (message_id, participant, conversation_id, model, model_trust, trust_score, source_trust, source_na, comment, prompted_by, trust_rating_edits, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT (message_id) DO UPDATE SET
+                 model_trust = EXCLUDED.model_trust,
                  trust_score = EXCLUDED.trust_score,
                  source_trust = EXCLUDED.source_trust,
                  source_na = EXCLUDED.source_na,
+                 comment = EXCLUDED.comment,
+                 trust_rating_edits = EXCLUDED.trust_rating_edits,
                  updated_at = EXCLUDED.updated_at""",
             (
                 message_id,
                 pid,
                 msg["conversation_id"],
                 msg["model"],
+                final_model_trust,
                 final_trust,
                 final_source,
                 final_na,
+                final_comment,
                 b.prompted_by,
+                next_edits,
                 now,
                 now,
             ),
         )
     log_event(
         pid,
-        "rate_message",
+        "rating_comment" if b.comment is not None and b.model_trust is None and b.trust_score is None and b.source_trust is None and not b.source_na else "rate_message",
         msg["conversation_id"],
-        json.dumps({"mid": message_id, "trust": final_trust, "source": "na" if final_na else final_source, "via": b.prompted_by}),
+        json.dumps(
+            {
+                "mid": message_id,
+                "model_trust": final_model_trust,
+                "trust": final_trust,
+                "source": "na" if final_na else final_source,
+                "comment_chars": len(final_comment) if final_comment else 0,
+            }
+        ),
     )
     return {
         "ok": True,
         "message_id": message_id,
+        "model_trust": final_model_trust,
         "trust_score": final_trust,
         "source_trust": final_source,
         "source_na": final_na,
+        "comment": final_comment or "",
     }
 
 
@@ -692,18 +976,23 @@ def export(request: Request, x_admin_token: str | None = Header(None)):
         "model",
         "role",
         "content",
+        "char_count",
         "ts",
         "latency_ms",
+        "model_trust",
         "trust_score",
         "source_trust",
         "source_na",
+        "comment",
         "prompted_by",
         "rated_at",
     ]
     with closing(db()) as c:
         rows = c.execute(
-            """SELECT m.id, m.participant, m.conversation_id, m.model, m.role, m.content, m.ts, m.latency_ms,
-                      r.trust_score, r.source_trust, r.source_na, r.prompted_by, r.updated_at AS rated_at
+            """SELECT m.id, m.participant, m.conversation_id, m.model, m.role, m.content,
+                      COALESCE(m.char_count, LENGTH(m.content)) AS char_count, m.ts, m.latency_ms,
+                      r.model_trust, r.trust_score, r.source_trust, r.source_na, r.comment, r.prompted_by,
+                      r.updated_at AS rated_at
                  FROM messages m
                  LEFT JOIN message_ratings r ON r.message_id = m.id
                 ORDER BY m.id"""
@@ -728,10 +1017,13 @@ def export_ratings(request: Request, x_admin_token: str | None = Header(None)):
         "participant",
         "conversation_id",
         "model",
+        "model_trust",
         "trust_score",
         "source_trust",
         "source_na",
+        "comment",
         "prompted_by",
+        "trust_rating_edits",
         "created_at",
         "updated_at",
     ]
@@ -745,6 +1037,76 @@ def export_ratings(request: Request, x_admin_token: str | None = Header(None)):
         buf.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="ratings.csv"'},
+    )
+
+
+@app.get("/admin/turns.csv")
+def export_turns(request: Request, x_admin_token: str | None = Header(None)):
+    """1-row-per-turn research dataset for reliance, reading time, and multilevel modeling."""
+    check_admin(x_admin_token, request)
+    cols = [
+        "turn_id",
+        "participant_id",
+        "participant_lang",
+        "session_id",
+        "conversation_id",
+        "turn_index",
+        "model_id",
+        "temperature",
+        "system_prompt_version",
+        "user_prompt_text",
+        "user_char_count",
+        "user_word_count",
+        "ai_response_text",
+        "ai_char_count",
+        "ai_word_count",
+        "latency_ms",
+        "prompt_submitted_at",
+        "response_complete_at",
+        "first_keystroke_at",
+        "next_prompt_submitted_at",
+        "tab_active_ms",
+        "copied_response",
+        "clicked_regenerate",
+        "clicked_link_or_source",
+        "model_trust",
+        "perceived_trust",
+        "source_trust",
+        "source_na",
+        "low_trust_comment",
+        "trust_rated_at",
+        "trust_updated_at",
+        "trust_rating_edits",
+        "error",
+    ]
+    with closing(db()) as c:
+        rows = c.execute(
+            """SELECT t.id AS turn_id, t.participant_id, p.lang AS participant_lang, t.session_id,
+                      t.conversation_id, t.turn_index, t.model_id, t.temperature, t.system_prompt_version,
+                      t.user_prompt_text, t.user_char_count, t.user_word_count,
+                      t.ai_response_text, t.ai_char_count, t.ai_word_count, t.latency_ms,
+                      t.prompt_submitted_at, t.response_complete_at, t.first_keystroke_at,
+                      t.next_prompt_submitted_at, t.tab_active_ms,
+                      CASE WHEN t.copied_response THEN 1 ELSE 0 END AS copied_response,
+                      CASE WHEN t.clicked_regenerate THEN 1 ELSE 0 END AS clicked_regenerate,
+                      CASE WHEN t.clicked_link_or_source THEN 1 ELSE 0 END AS clicked_link_or_source,
+                      r.model_trust, r.trust_score AS perceived_trust, r.source_trust,
+                      CASE WHEN r.source_na THEN 1 ELSE 0 END AS source_na,
+                      r.comment AS low_trust_comment, r.created_at AS trust_rated_at,
+                      r.updated_at AS trust_updated_at, r.trust_rating_edits, t.error
+                 FROM turns t
+                 LEFT JOIN participants p ON p.id = t.participant_id
+                 LEFT JOIN message_ratings r ON r.message_id = t.assistant_message_id
+                ORDER BY t.id"""
+        ).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    w.writerows(tuple(csv_safe(v) for v in r) for r in rows)
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="turns.csv"'},
     )
 
 

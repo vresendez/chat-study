@@ -9,6 +9,7 @@ function LangSwitch({ lang, onChange }) {
         <button
           key={code}
           type="button"
+          data-track={`lang:${code}`}
           className={lang === code ? "active" : ""}
           aria-pressed={lang === code}
           onClick={() => onChange(code)}
@@ -114,10 +115,68 @@ function Login({ lang, onLangChange, onDone }) {
 }
 
 const SCALE = [1, 2, 3, 4, 5, 6, 7];
+const MAX_PROMPT_CHARS = 1000;
 
-function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSource, onNa, saved }) {
+function RatingControls({
+  t,
+  model,
+  modelTrust,
+  trustScore,
+  sourceTrust,
+  sourceNa,
+  comment,
+  onModelTrust,
+  onTrust,
+  onSource,
+  onNa,
+  onSaveComment,
+  saved,
+}) {
+  const [draft, setDraft] = useState(comment || "");
+  const [commentSaved, setCommentSaved] = useState(false);
+
+  useEffect(() => {
+    setDraft(comment || "");
+  }, [comment]);
+
+  const isLowTrust =
+    (modelTrust !== null && modelTrust <= 3) ||
+    (trustScore !== null && trustScore <= 3) ||
+    (!sourceNa && sourceTrust !== null && sourceTrust <= 3);
+  const showComment = isLowTrust || Boolean(comment);
+
+  async function submitComment(e) {
+    e.preventDefault();
+    await onSaveComment(draft);
+    setCommentSaved(true);
+  }
+
   return (
     <div className="rating-rows">
+      <div className="rating-row">
+        <div className="rating-label">
+          <span>
+            {t.modelTrustPrefix}
+            {model ? ` (${model})` : ""}
+          </span>
+          <small>{t.trustScaleHint}</small>
+        </div>
+        <div className="scale" role="group" aria-label={t.modelTrustPrefix}>
+          {SCALE.map((n) => (
+            <button
+              key={n}
+              type="button"
+              data-track={`rate:model:${model || "ai"}:${n}`}
+              className={`scale-btn ${modelTrust === n ? "selected" : ""}`}
+              aria-pressed={modelTrust === n}
+              onClick={() => onModelTrust(n)}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="rating-row">
         <div className="rating-label">
           <span>{t.trustLabel}</span>
@@ -128,6 +187,7 @@ function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSourc
             <button
               key={n}
               type="button"
+              data-track={`rate:response:${model || "ai"}:${n}`}
               className={`scale-btn ${trustScore === n ? "selected" : ""}`}
               aria-pressed={trustScore === n}
               onClick={() => onTrust(n)}
@@ -148,6 +208,7 @@ function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSourc
             <button
               key={n}
               type="button"
+              data-track={`rate:source:${model || "ai"}:${n}`}
               className={`scale-btn ${!sourceNa && sourceTrust === n ? "selected" : ""}`}
               aria-pressed={!sourceNa && sourceTrust === n}
               onClick={() => onSource(n)}
@@ -157,6 +218,7 @@ function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSourc
           ))}
           <button
             type="button"
+            data-track={`rate:source:${model || "ai"}:na`}
             className={`scale-btn na ${sourceNa ? "selected" : ""}`}
             aria-pressed={Boolean(sourceNa)}
             title={t.naTitle}
@@ -166,9 +228,66 @@ function RatingControls({ t, trustScore, sourceTrust, sourceNa, onTrust, onSourc
           </button>
         </div>
       </div>
-      {saved && <span className="rating-saved">{t.saved}</span>}
+
+      {showComment && (
+        <form className="rating-comment" onSubmit={submitComment}>
+          <label className="rating-comment-label">{t.lowTrustPrompt}</label>
+          <textarea
+            rows={2}
+            maxLength={1000}
+            data-track="rating-comment-input"
+            placeholder={t.commentPlaceholder}
+            value={draft}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCommentSaved(false);
+            }}
+          />
+          <div className="rating-comment-actions">
+            {commentSaved && <span className="rating-saved">{t.commentSaved}</span>}
+            <button
+              type="submit"
+              className="btn-comment"
+              data-track="rating-comment-save"
+              disabled={!draft.trim()}
+            >
+              {t.saveComment}
+            </button>
+          </div>
+        </form>
+      )}
+      {saved && !commentSaved && <span className="rating-saved">{t.saved}</span>}
     </div>
   );
+}
+
+const URL_RE = /(https?:\/\/[^\s<>()[\]"']+)/g;
+
+function renderRichText(text, onLinkClick) {
+  if (!text) return null;
+  const parts = text.split(URL_RE);
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1) {
+      // Strip trailing sentence punctuation from detected URLs
+      const cleaned = part.replace(/[.,;:!?]+$/, "");
+      const trailing = part.slice(cleaned.length);
+      return (
+        <span key={idx}>
+          <a
+            href={cleaned}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-track="source-link"
+            onClick={() => onLinkClick?.(cleaned)}
+          >
+            {cleaned}
+          </a>
+          {trailing}
+        </span>
+      );
+    }
+    return part;
+  });
 }
 
 function Chat({ participant, models, lang, onLangChange, onLogout }) {
@@ -182,7 +301,52 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState(null);
   const endRef = useRef(null);
+  // Tracks active reading/inspection time & first keystroke after the latest assistant reply
+  const activeTurnRef = useRef({ turnId: null, visibleSince: null, activeMs: 0, firstKeystrokeAt: null });
+
+  function snapshotActiveTurn(reset = false) {
+    const cur = activeTurnRef.current;
+    if (!cur.turnId) return null;
+    let totalMs = cur.activeMs;
+    if (cur.visibleSince !== null && document.visibilityState === "visible") {
+      totalMs += Math.max(0, Date.now() - cur.visibleSince);
+    }
+    const snap = {
+      turnId: cur.turnId,
+      add_tab_active_ms: Math.round(totalMs),
+      first_keystroke_at: cur.firstKeystrokeAt,
+    };
+    if (reset) {
+      cur.activeMs = 0;
+      cur.visibleSince = document.visibilityState === "visible" ? Date.now() : null;
+    }
+    return snap;
+  }
+
+  function flushActiveTurn(clearTurn = false) {
+    const snap = snapshotActiveTurn(true);
+    if (clearTurn) {
+      activeTurnRef.current = { turnId: null, visibleSince: null, activeMs: 0, firstKeystrokeAt: null };
+    }
+    if (snap && (snap.add_tab_active_ms > 0 || snap.first_keystroke_at !== null)) {
+      api.turnTelemetryBeacon(snap.turnId, {
+        add_tab_active_ms: snap.add_tab_active_ms,
+        first_keystroke_at: snap.first_keystroke_at,
+      });
+    }
+  }
+
+  function startTrackingTurn(turnId) {
+    if (!turnId) return;
+    activeTurnRef.current = {
+      turnId,
+      visibleSince: document.visibilityState === "visible" ? Date.now() : null,
+      activeMs: 0,
+      firstKeystrokeAt: null,
+    };
+  }
 
   const loadConvs = () => api.conversations().then(setConvs).catch(() => {});
   useEffect(() => {
@@ -192,16 +356,43 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+  useEffect(() => {
+    function onVisibility() {
+      const cur = activeTurnRef.current;
+      if (!cur.turnId) return;
+      if (document.visibilityState === "hidden") {
+        flushActiveTurn(false);
+        cur.visibleSince = null;
+      } else {
+        cur.visibleSince = Date.now();
+      }
+    }
+    function onPageHide() {
+      flushActiveTurn(false);
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      flushActiveTurn(true);
+    };
+  }, []);
 
   async function open(id) {
+    flushActiveTurn(true);
     setCid(id);
     setError("");
     setMenuOpen(false);
     api.event("open_chat", id);
-    setMessages(await api.conversation(id));
+    const loaded = await api.conversation(id);
+    setMessages(loaded);
+    const lastAssistant = [...loaded].reverse().find((m) => m.role === "assistant" && m.turn_id);
+    if (lastAssistant) startTrackingTurn(lastAssistant.turn_id);
   }
 
   function newChat() {
+    flushActiveTurn(true);
     setCid(null);
     setMessages([]);
     setError("");
@@ -243,57 +434,122 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
 
   async function saveRating(messageId, patch) {
     const current = messages.find((m) => m.id === messageId) || {};
+    const nextModelTrust = patch.model_trust !== undefined ? patch.model_trust : current.model_trust ?? null;
     const nextTrust = patch.trust_score !== undefined ? patch.trust_score : current.trust_score ?? null;
     const nextNa = patch.source_na !== undefined ? patch.source_na : Boolean(current.source_na);
     const nextSource = nextNa ? null : patch.source_trust !== undefined ? patch.source_trust : current.source_trust ?? null;
+    const nextComment = patch.comment !== undefined ? patch.comment : current.comment ?? "";
 
     setMessages((ms) =>
       ms.map((m) =>
         m.id === messageId
-          ? { ...m, trust_score: nextTrust, source_trust: nextSource, source_na: nextNa, ratingSaved: true }
+          ? {
+              ...m,
+              model_trust: nextModelTrust,
+              trust_score: nextTrust,
+              source_trust: nextSource,
+              source_na: nextNa,
+              comment: nextComment,
+              ratingSaved: true,
+            }
           : m
       )
     );
     try {
-      await api.rateMessage(messageId, {
+      const payload = {
+        model_trust: nextModelTrust,
         trust_score: nextTrust,
         source_trust: nextSource,
         source_na: nextNa,
         prompted_by: "inline",
-      });
+      };
+      if (patch.comment !== undefined) payload.comment = patch.comment;
+      await api.rateMessage(messageId, payload);
     } catch (err) {
       setError(translateError(lang, err.message));
     }
   }
 
-  async function send(e, preset) {
+  function trackClick(e) {
+    const el = e.target?.closest?.("button, a, select, input, textarea, [data-track]");
+    if (!el) return;
+    const label =
+      el.dataset?.track ||
+      el.id ||
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      el.tagName.toLowerCase();
+    api.event("click", cid, String(label).slice(0, 180));
+  }
+
+  async function copyResponse(m) {
+    try {
+      await navigator.clipboard.writeText(m.content);
+      setCopiedId(m.id);
+      setTimeout(() => setCopiedId((cur) => (cur === m.id ? null : cur)), 1800);
+    } catch {}
+    if (m.turn_id) api.turnTelemetry(m.turn_id, { copied_response: true });
+  }
+
+  function recordFirstKeystroke(e) {
+    if (["Shift", "Control", "Alt", "Meta", "CapsLock", "Tab", "Escape"].includes(e.key)) return;
+    const cur = activeTurnRef.current;
+    if (cur.turnId && cur.firstKeystrokeAt === null) {
+      cur.firstKeystrokeAt = Date.now() / 1000;
+      api.turnTelemetry(cur.turnId, { first_keystroke_at: cur.firstKeystrokeAt });
+    }
+  }
+
+  async function send(e, preset, regenOpts = null) {
     e?.preventDefault();
     const message = (preset ?? text).trim();
     if (!message || busy) return;
-    setText("");
+    const prevSnap = snapshotActiveTurn(true);
+    activeTurnRef.current = { turnId: null, visibleSince: null, activeMs: 0, firstKeystrokeAt: null };
+
+    if (!regenOpts) setText("");
     setError("");
     setBusy(true);
     setMessages((m) => [...m, { role: "user", content: message }, { role: "assistant", content: "", model }]);
+    let completedTurnId = null;
     try {
-      await streamChat({ conversation_id: cid, model, message }, (ev) => {
-        if (ev.cid) setCid(ev.cid);
-        if (ev.t)
-          setMessages((m) => {
-            const copy = [...m];
-            const last = copy[copy.length - 1];
-            copy[copy.length - 1] = { ...last, content: last.content + ev.t };
-            return copy;
-          });
-        if (ev.error) setError(translateError(lang, ev.error));
-        if (ev.done && ev.message_id) {
-          setMessages((m) => {
-            const copy = [...m];
-            const last = copy[copy.length - 1];
-            copy[copy.length - 1] = { ...last, id: ev.message_id };
-            return copy;
-          });
+      await streamChat(
+        {
+          conversation_id: cid,
+          model,
+          message,
+          is_regenerate: Boolean(regenOpts),
+          regenerate_turn_id: regenOpts?.turnId ?? null,
+          prev_turn_id: prevSnap?.turnId ?? null,
+          prev_first_keystroke_at: prevSnap?.first_keystroke_at ?? null,
+          prev_tab_active_ms: prevSnap?.add_tab_active_ms ?? 0,
+        },
+        (ev) => {
+          if (ev.cid) setCid(ev.cid);
+          if (ev.t)
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              copy[copy.length - 1] = { ...last, content: last.content + ev.t };
+              return copy;
+            });
+          if (ev.error) setError(translateError(lang, ev.error));
+          if (ev.done) {
+            if (ev.turn_id) completedTurnId = ev.turn_id;
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              copy[copy.length - 1] = {
+                ...last,
+                id: ev.message_id || last.id,
+                turn_id: ev.turn_id || last.turn_id,
+              };
+              return copy;
+            });
+          }
         }
-      });
+      );
+      if (completedTurnId) startTrackingTurn(completedTurnId);
       loadConvs();
     } catch (err) {
       setError(translateError(lang, err.message));
@@ -303,26 +559,39 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
     }
   }
 
+  function handleRegenerate(assistantIdx, m) {
+    if (busy) return;
+    let promptText = null;
+    for (let j = assistantIdx - 1; j >= 0; j--) {
+      if (messages[j].role === "user") {
+        promptText = messages[j].content;
+        break;
+      }
+    }
+    if (!promptText) return;
+    send(null, promptText, { turnId: m.turn_id ?? null });
+  }
+
   return (
-    <div className="layout">
+    <div className="layout" onClickCapture={trackClick}>
       <aside className={`sidebar ${menuOpen ? "open" : ""}`}>
         <div className="brand">
           <img src="/logo.png" alt="Public Tech Media Lab" />
           <b>Newsroom<br />Chat Lab</b>
         </div>
-        <button id="new-chat" className="new" onClick={newChat}>{Icon.plus} {t.newChat}</button>
+        <button id="new-chat" data-track="new-chat" className="new" onClick={newChat}>{Icon.plus} {t.newChat}</button>
         <p className="side-title">{t.yourChats}</p>
         <ul>
           {convs.length === 0 && <li className="empty">{t.noChats}</li>}
           {convs.map((c) => (
             <li key={c.id} className={`conv ${c.id === cid ? "active" : ""}`}>
-              <button className="title" onClick={() => open(c.id)} title={c.title}>
+              <button className="title" data-track={`open-chat:${c.id}`} onClick={() => open(c.id)} title={c.title}>
                 {(c.title || t.untitled).slice(0, 40)}
               </button>
-              <button className="icon" title={t.downloadChat} aria-label={t.downloadChat} onClick={() => download(c.id, c.title)}>
+              <button className="icon" data-track={`download-chat:${c.id}`} title={t.downloadChat} aria-label={t.downloadChat} onClick={() => download(c.id, c.title)}>
                 {Icon.download}
               </button>
-              <button className="icon del" title={t.deleteChat} aria-label={t.deleteChat} onClick={() => remove(c.id)}>
+              <button className="icon del" data-track={`delete-chat:${c.id}`} title={t.deleteChat} aria-label={t.deleteChat} onClick={() => remove(c.id)}>
                 {Icon.trash}
               </button>
             </li>
@@ -333,16 +602,37 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
         </div>
         <div className="who">
           <span title={participant}>{participant}</span>
-          <button className="link" id="logout-btn" onClick={onLogout}>{t.logout}</button>
+          <button
+            className="link"
+            id="logout-btn"
+            data-track="logout"
+            onClick={() => {
+              flushActiveTurn(true);
+              onLogout();
+            }}
+          >
+            {t.logout}
+          </button>
         </div>
       </aside>
 
       <section className="chat">
         <header>
-          <button className="burger" aria-label={t.openChatList} onClick={() => setMenuOpen((v) => !v)}>{Icon.menu}</button>
+          <button
+            className="burger"
+            data-track="toggle-menu"
+            aria-label={t.openChatList}
+            onClick={() => {
+              setMenuOpen((v) => !v);
+              api.event("toggle_menu", cid);
+            }}
+          >
+            {Icon.menu}
+          </button>
           <label htmlFor="model">{t.model}</label>
           <select
             id="model"
+            data-track="model-select"
             value={model}
             onChange={(e) => {
               setModel(e.target.value);
@@ -362,51 +652,133 @@ function Chat({ participant, models, lang, onLangChange, onLogout }) {
               <h2>{t.welcomeTitle}</h2>
               <p className="muted">{t.welcomeSubtitle}</p>
               <div className="starters">
-                {t.starters.map((s) => (
-                  <button key={s} className="starter" onClick={() => send(null, s)}>{s}</button>
+                {t.starters.map((s, idx) => (
+                  <button
+                    key={s}
+                    className="starter"
+                    data-track={`starter:${idx + 1}`}
+                    onClick={() => {
+                      api.event("starter_click", cid, `starter:${idx + 1}`);
+                      send(null, s);
+                    }}
+                  >
+                    {s}
+                  </button>
                 ))}
               </div>
             </div>
           )}
-          {messages.map((m, i) => (
-            <div key={m.id || i} className={`msg ${m.role}`}>
-              {m.role === "assistant" && m.model && <small className="tag">{m.model}</small>}
-              <div>
-                {m.content || (busy && i === messages.length - 1 ? <span className="dots"><i /><i /><i /></span> : "")}
-              </div>
-              {m.role === "assistant" && m.id && m.content && !m.content.startsWith("[error:") && (
-                <div className="rating-bar">
-                  <RatingControls
-                    t={t}
-                    trustScore={m.trust_score ?? null}
-                    sourceTrust={m.source_trust ?? null}
-                    sourceNa={Boolean(m.source_na)}
-                    saved={Boolean(m.ratingSaved)}
-                    onTrust={(n) => saveRating(m.id, { trust_score: n })}
-                    onSource={(n) => saveRating(m.id, { source_trust: n, source_na: false })}
-                    onNa={() => saveRating(m.id, { source_trust: null, source_na: true })}
-                  />
+          {messages.map((m, i) => {
+            const isAssistantDone = m.role === "assistant" && m.id && m.content && !m.content.startsWith("[error:");
+            const isLatestAssistant = isAssistantDone && i === messages.length - 1;
+            return (
+              <div
+                key={m.id || i}
+                className={`msg ${m.role}`}
+                onCopy={
+                  m.role === "assistant" && m.turn_id
+                    ? () => api.turnTelemetry(m.turn_id, { copied_response: true })
+                    : undefined
+                }
+              >
+                {m.role === "assistant" && m.model && (
+                  <div className="msg-head">
+                    <small className="tag">{m.model}</small>
+                    {isAssistantDone && (
+                      <div className="msg-actions">
+                        <button
+                          type="button"
+                          className="msg-action"
+                          data-track={`copy-response:${m.turn_id || m.id}`}
+                          onClick={() => copyResponse(m)}
+                        >
+                          {copiedId === m.id ? t.copied : t.copy}
+                        </button>
+                        {isLatestAssistant && (
+                          <button
+                            type="button"
+                            className="msg-action"
+                            data-track={`regenerate:${m.turn_id || m.id}`}
+                            disabled={busy}
+                            onClick={() => handleRegenerate(i, m)}
+                          >
+                            {t.regenerate}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="msg-body">
+                  {m.content
+                    ? m.role === "assistant"
+                      ? renderRichText(m.content, (url) => {
+                          if (m.turn_id) {
+                            api.turnTelemetry(m.turn_id, { clicked_link_or_source: true, link_url: url });
+                          }
+                        })
+                      : m.content
+                    : busy && i === messages.length - 1
+                      ? <span className="dots"><i /><i /><i /></span>
+                      : ""}
                 </div>
-              )}
-            </div>
-          ))}
+                {isAssistantDone && (
+                  <div className="rating-bar">
+                    <RatingControls
+                      t={t}
+                      model={m.model}
+                      modelTrust={m.model_trust ?? null}
+                      trustScore={m.trust_score ?? null}
+                      sourceTrust={m.source_trust ?? null}
+                      sourceNa={Boolean(m.source_na)}
+                      comment={m.comment || ""}
+                      saved={Boolean(m.ratingSaved)}
+                      onModelTrust={(n) => saveRating(m.id, { model_trust: n })}
+                      onTrust={(n) => saveRating(m.id, { trust_score: n })}
+                      onSource={(n) => saveRating(m.id, { source_trust: n, source_na: false })}
+                      onNa={() => saveRating(m.id, { source_trust: null, source_na: true })}
+                      onSaveComment={(val) => saveRating(m.id, { comment: val })}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
           <div ref={endRef} />
         </div>
 
         {error && <p className="error bar">{error}</p>}
         <form className="composer" onSubmit={send}>
-          <textarea
-            id="message"
-            rows={2}
-            maxLength={8000}
-            placeholder={t.composerPlaceholder}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) send(e);
-            }}
-          />
-          <button id="send-btn" disabled={busy || !text.trim()} aria-label={t.send}>{Icon.send}<span>{t.send}</span></button>
+          <div className="composer-input">
+            <textarea
+              id="message"
+              data-track="prompt-input"
+              rows={2}
+              maxLength={MAX_PROMPT_CHARS}
+              placeholder={t.composerPlaceholder}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  send(e);
+                } else {
+                  recordFirstKeystroke(e);
+                }
+              }}
+            />
+            <span className={`char-count ${text.length >= MAX_PROMPT_CHARS ? "limit" : ""}`}>
+              {text.length} / {MAX_PROMPT_CHARS}
+            </span>
+          </div>
+          <button
+            id="send-btn"
+            data-track="send-prompt"
+            disabled={busy || !text.trim() || text.trim().length > MAX_PROMPT_CHARS}
+            aria-label={t.send}
+          >
+            {Icon.send}
+            <span>{t.send}</span>
+          </button>
         </form>
       </section>
     </div>

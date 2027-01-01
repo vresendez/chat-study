@@ -28,18 +28,33 @@ export const api = {
     request(`/api/messages/${messageId}/rating`, { method: "POST", body: JSON.stringify(payload) }),
   setLanguage: (lang) =>
     request("/api/language", { method: "POST", body: JSON.stringify({ lang }) }),
+  turnTelemetry: (turnId, payload) =>
+    request(`/api/turns/${turnId}/telemetry`, { method: "POST", body: JSON.stringify(payload) }).catch(() => {}),
+  turnTelemetryBeacon: (turnId, payload) => {
+    try {
+      const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
+      if (navigator.sendBeacon && navigator.sendBeacon(`/api/turns/${turnId}/telemetry`, blob)) return;
+    } catch {}
+    fetch(`/api/turns/${turnId}/telemetry`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  },
   // fire-and-forget: record a UI interaction for the study dataset
   event: (type, conversation_id = null, detail = null) =>
     request("/api/event", { method: "POST", body: JSON.stringify({ type, conversation_id, detail }) }).catch(() => {}),
 };
 
-// POST /api/chat and read the server-sent events: {cid} {t} {error} {done}
-export async function streamChat({ conversation_id, model, message }, onEvent) {
+// POST /api/chat and read the server-sent events: {cid, turn_id} {t} {error} {done, message_id, turn_id}
+export async function streamChat(payload, onEvent) {
   const res = await fetch("/api/chat", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ conversation_id, model, message }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     let detail = res.statusText;
